@@ -11,6 +11,8 @@
 #include <SDL3/SDL_audio.h>
 #include <SDL3/SDL_log.h>
 #include <SDL3/SDL_init.h>
+#include <SDL3/SDL_thread.h>
+#include <SDL3/SDL_timer.h>
 
 class tTVPSoundBufferSDL;
 static tTJSCriticalSection s_hostAudioBuffersCS;
@@ -359,6 +361,51 @@ iTVPSoundBuffer* TVPCreateSoundBuffer(tTVPWaveFormat& fmt, int bufcount)
         return nullptr;
 }
 
+// Mikage (GPL-3.0-or-later): the first SDL_OpenAudioDevice of a session
+// opens the physical device, which took 84-338 ms on iOS (NEKOPARA Vol. 4
+// title music, all inside bufferCreate). Open one paused logical device on a
+// worker thread at startup and keep it for the session, so the physical device
+// is already open when the game starts its first sound and every buffer's own
+// open is cheap.
+static SDL_Thread* s_warmAudioThread = nullptr;
+static std::atomic<SDL_AudioDeviceID> s_warmAudioDevice{0};
+
+static int SDLCALL WarmAudioDevice(void*)
+{
+    const Uint64 started = SDL_GetTicksNS();
+    const SDL_AudioDeviceID device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, NULL);
+    if (!device)
+    {
+        SDL_Log("audio.warm failed: %s", SDL_GetError());
+        return 0;
+    }
+    // No stream is bound; paused, it only keeps the physical device open.
+    SDL_PauseAudioDevice(device);
+    s_warmAudioDevice.store(device, std::memory_order_release);
+    SDL_Log("audio.warm openMS=%.3f", static_cast<double>(SDL_GetTicksNS() - started) / 1000000.0);
+    return 0;
+}
+
+void TVPPrewarmAudioDevice()
+{
+    if (s_warmAudioThread || s_warmAudioDevice.load(std::memory_order_acquire))
+        return;
+    s_warmAudioThread = SDL_CreateThread(WarmAudioDevice, "MikageAudioWarm", nullptr);
+    if (!s_warmAudioThread)
+        SDL_Log("audio.warm thread failed: %s", SDL_GetError());
+}
+
+static void TVPReleaseWarmAudioDevice()
+{
+    if (s_warmAudioThread)
+    {
+        SDL_WaitThread(s_warmAudioThread, nullptr);
+        s_warmAudioThread = nullptr;
+    }
+    if (const SDL_AudioDeviceID device = s_warmAudioDevice.exchange(0, std::memory_order_acq_rel))
+        SDL_CloseAudioDevice(device);
+}
+
 void TVPSetAudioSuspended(bool suspended)
 {
     s_hostAudioSuspended.store(suspended, std::memory_order_release);
@@ -369,6 +416,8 @@ void TVPSetAudioSuspended(bool suspended)
 
 void TVPResetAudioSessionState()
 {
+    // Before SDL_Quit, which ends the audio subsystem the device belongs to.
+    TVPReleaseWarmAudioDevice();
     s_hostAudioSuspended.store(true, std::memory_order_release);
     tTJSCriticalSectionHolder holder(s_hostAudioBuffersCS);
     s_hostAudioBuffers.clear();

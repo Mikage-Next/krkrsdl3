@@ -62,6 +62,7 @@ static bool tvp_drawSceneLastTickValid = false;
 static std::string tvp_activeRendererName;
 
 extern void TVPResetAudioSessionState();
+extern void TVPPrewarmAudioDevice();
 
 extern "C" void MikageKRKRSetWindowScene(void* scene)
 {
@@ -295,6 +296,8 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
         SDL_Log("Fail to initialize SDL.");
         return SDL_APP_FAILURE;
     }
+    // Mikage (GPL-3.0-or-later): open the audio device while the game boots.
+    TVPPrewarmAudioDevice();
 
     // 窗口（按所选后端决定标志位；创建失败时回退软渲染）
     if (!TVPCreateWindowForBackend(TVPSettings.renderer))
