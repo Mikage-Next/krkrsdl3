@@ -31,9 +31,9 @@ struct EmoteSharedResourceCacheStats
 // Clears all retained entries. `reason` is diagnostics only; callers pass the
 // invalidation source so a device log can attribute reload storms.
 void ClearSharedEmoteResourceCache(const char* reason = "unspecified");
-// Drops least-recently-used entries down to a fraction of the budget. Used for
-// OS/game memory-compact requests: a full clear converts later loads of the
-// same resources into full re-reads, while trimming keeps the hot entries.
+// Drops least-recently-used entries down to a fraction of the budget, keeping
+// the hot entries. Script System.doCompact() no longer trims (see
+// TVPApplication.cpp); real low-memory warnings clear instead.
 void TrimSharedEmoteResourceCache(const char* reason = "unspecified");
 void InvalidateSharedEmoteResource(const std::string& canonicalPath);
 EmoteSharedResourceCacheStats GetSharedEmoteResourceCacheStats();
@@ -45,7 +45,7 @@ class emotefile;
 // textures, for the next manager that loads the same archive member. Games
 // create a manager per line and reload the same characters several times a
 // second; reusing the file skips the tree build and texture uploads. The pool
-// is cleared with the shared cache and trimmed on memory compaction.
+// is cleared with the shared cache.
 // Takes ownership; deletes the file when it cannot be pooled.
 void ReleaseEmoteFile(emotefile* file);
 // A pooled file for (canonicalPath, seed), reset to its loaded state, or null.

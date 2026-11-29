@@ -46,10 +46,17 @@ struct tTVPClearEmoteResourceCacheCallback : public tTVPCompactEventCallbackIntf
     {
         if (level >= TVP_COMPACT_LEVEL_MINIMIZE)
         {
-            // Trim instead of clearing. Games call System.doCompact() routinely
-            // (for example before movies); a full clear turns every later load
-            // of the same resource into a disk read plus a full parse again.
-            emoteplayer::TrimSharedEmoteResourceCache("memoryCompact");
+            // Mikage (GPL-3.0-or-later): keep the decoded models. This event
+            // comes from the game's own System.doCompact() (NEKOPARA Vol. 4
+            // calls it at every scene change), not from memory pressure. The
+            // cache already stays within its RAM budget, and a real low-memory
+            // warning clears it (SDL_EVENT_LOW_MEMORY). Trimming here made the
+            // next scene decode its characters again, 35-49 ms each.
+            const auto stats = emoteplayer::GetSharedEmoteResourceCacheStats();
+            TVPConsoleLog("emote.resourceCache action=keep reason=memoryCompact entries=%llu "
+                          "retainedBytes=%llu",
+                          static_cast<unsigned long long>(stats.entries),
+                          static_cast<unsigned long long>(stats.retainedBytes));
         }
     }
 };
