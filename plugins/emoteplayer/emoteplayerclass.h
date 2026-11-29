@@ -238,7 +238,7 @@ public:
     tTJSString get_motionKey() { return _motionKey; }
     void set_motionKey(tTJSString motionKey)
     {
-        markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
+        markContentChanged("motionKey"); // Mikage (GPL-3.0-or-later): see draw()
         _motionKey = motionKey;
         emtEngine._mainfile = _resourceManager->GetPlayerByName(motionKey);
     }
@@ -337,7 +337,16 @@ public:
     void setZoom(tjs_real x, tjs_real y);
     // Mikage (GPL-3.0-or-later): called by every script call that can change
     // the picture in a way the draw inputs below do not show.
-    void markContentChanged() { ++_contentVersion; }
+    void markContentChanged(const char* source)
+    {
+        ++_contentVersion;
+        _contentSource = source;
+    }
+    enum DrawInput
+    {
+        DrawInputSame, DrawInputScript, DrawInputTarget, DrawInputFiles, DrawInputArea,
+        DrawInputTick, DrawInputPlacement, DrawInputColor, DrawInputValues, DrawInputCount
+    };
     
 protected:
     bool isMotion = false;
@@ -415,6 +424,13 @@ private:
     DrawInputs _drawnInputs;
     void captureDrawInputs(DrawInputs& out, const void* layer, const void* renderer) const;
     bool drawInputsUnchanged(const void* layer, const void* renderer) const;
+    int compareDrawInputs(const DrawInputs& d, const void* layer, const void* renderer,
+                          const std::string** changed, bool ignoreScript) const;
+    // Diagnostics only (see probeDraw in the .cpp).
+    const char* _contentSource = nullptr;
+    bool _probeInputsValid = false;
+    DrawInputs _probeInputs;
+    void probeDraw(int path, const void* target, const void* renderer);
 };
 
 class Player : public EmotePlayer
