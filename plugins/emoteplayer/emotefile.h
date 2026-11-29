@@ -426,7 +426,10 @@ public:
 
 private:
     void LoadDecodedResource(std::shared_ptr<const EmoteDecodedResource> resource);
-    std::shared_ptr<const EmoteDecodedResource> SnapshotDecodedResource();
+    std::shared_ptr<const EmoteDecodedResource> SnapshotDecodedResource(bool enforceBudget = true);
+    // Mikage (GPL-3.0-or-later): bytes and tables of this file for a lazy
+    // script tree, when the file was not loaded from a shared resource.
+    std::shared_ptr<const EmoteDecodedResource> _treeResource;
     // Decoded name/string tables, read once per file instead of once per
     // occurrence during whole-tree materialization. Entries stay in the VM's
     // character encoding so each use converts exactly as the per-byte path did;

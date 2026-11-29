@@ -8,6 +8,7 @@
 #include "Platform.h"
 #include "tjsArray.h"
 #include "tjsDictionary.h"
+#include "tjsLazyContainer.h"
 
 #include "xp3filter.h"
 
@@ -141,6 +142,8 @@ public:
     void SetEndOfStorage() override { throw std::runtime_error("Emote resource is read-only"); }
     bool Flush() override { return true; }
     tjs_uint64 GetSize() override { return resource->bytes.size(); }
+    // Mikage (GPL-3.0-or-later): lets a lazy script tree share the bytes.
+    const std::shared_ptr<const EmoteDecodedResource>& Resource() const { return resource; }
 };
 
 using EmoteDecodedCache = EmoteResourceCache<std::pair<std::string, tjs_int>, EmoteDecodedResource>;
@@ -1719,10 +1722,13 @@ void emotefile::LoadDecodedResource(std::shared_ptr<const EmoteDecodedResource> 
     delete filePtr;
     filePtr = stream.release();
 }
-std::shared_ptr<const EmoteDecodedResource> emotefile::SnapshotDecodedResource()
+std::shared_ptr<const EmoteDecodedResource> emotefile::SnapshotDecodedResource(bool enforceBudget)
 {
     const auto size = filePtr->GetSize();
-    const auto budget = SharedEmoteCache().BudgetBytes();
+    // Mikage (GPL-3.0-or-later): a snapshot for a lazy script tree is not put
+    // in the shared cache, so the cache budget does not apply to it.
+    const auto budget = enforceBudget ? SharedEmoteCache().BudgetBytes()
+                                      : std::numeric_limits<tjs_uint64>::max();
     if (size > budget || size > std::numeric_limits<tjs_uint>::max()) return {};
     auto resource = std::make_shared<EmoteDecodedResource>();
     resource->header = _header;
@@ -1735,7 +1741,7 @@ std::shared_ptr<const EmoteDecodedResource> emotefile::SnapshotDecodedResource()
     resource->chunkLengths = chunkLengths;
     resource->extraChunkOffsets = extraChunkOffsets;
     resource->extraChunkLengths = extraChunkLengths;
-    if (resource->ByteCost() > budget - size) return {};
+    if (enforceBudget && resource->ByteCost() > budget - size) return {};
     resource->bytes.resize(static_cast<size_t>(size));
     const auto position = filePtr->GetPosition();
     filePtr->SetPosition(0);
@@ -1760,6 +1766,7 @@ bool emotefile::load(const ttstr& filePath)
     stringsOffset.clear(); namesData.clear(); charset.clear(); nameIndexes.clear(); namesCache.clear();
     namesCacheTJS.clear(); stringsCacheTJS.clear();
     _tjsNameTableReady = _tjsStringTableReady = false;
+    _treeResource.reset();
     chunkOffsets.clear(); chunkLengths.clear(); extraChunkOffsets.clear(); extraChunkLengths.clear();
     _header = {};
     isKrkr = true; isMotion = false; colorType = 0; isMirror = false;
@@ -2046,8 +2053,333 @@ bool emotefile::load(const ttstr& filePath)
     }
     return loaded;
 }
+// Mikage (GPL-3.0-or-later): the script tree of a whole emote file, built one
+// Array/Dictionary at a time on first access. It reads the same values as
+// emotefile::readAllObjs does with _fullTreeMaterialization set (resources and
+// extra chunks are void, a bad string index is void), from an immutable copy
+// of the bytes and tables that outlives the emotefile.
+static bool EmoteLazyTrees = true;
+
+struct EmoteTreeSource : std::enable_shared_from_this<EmoteTreeSource>
+{
+    std::shared_ptr<const EmoteDecodedResource> resource;
+    // TJS name and string tables, converted per entry on first use.
+    std::vector<ttstr> names;
+    std::vector<char> namesBuilt;
+    std::vector<tTJSVariant> strings;
+    std::vector<char> stringsBuilt;
+
+    explicit EmoteTreeSource(std::shared_ptr<const EmoteDecodedResource> value)
+        : resource(std::move(value)) {}
+
+    uint32_t readListInfo(tTJSBinaryStream& s, std::vector<uint32_t>* target)
+    {
+        PSB::parsePSBArray(
+            target, s.ReadI8LE() - static_cast<int8_t>(PSB::PSBObjType::ArrayN1) + 1, &s);
+        return s.GetPosition();
+    }
+    void refreshListInfo(tTJSBinaryStream& s, std::vector<uint32_t>* target1,
+                         std::vector<uint32_t>* target2)
+    {
+        target2->resize(target1->size());
+        uint32_t basePose = s.GetPosition();
+        for (uint32_t i = 0; i < target1->size(); i++)
+        {
+            s.SetPosition(basePose + target1->at(i));
+            target2->at(i) = s.ReadI32LE();
+            target1->at(i) += 4;
+        }
+    }
+    const ttstr& name(size_t index)
+    {
+        if (index >= resource->namesCache.size())
+            throw std::out_of_range("emote name index");
+        if (namesBuilt.size() != resource->namesCache.size())
+        {
+            names.resize(resource->namesCache.size());
+            namesBuilt.assign(resource->namesCache.size(), 0);
+        }
+        if (!namesBuilt[index])
+        {
+            names[index] = ttstr(resource->namesCache[index]);
+            namesBuilt[index] = 1;
+        }
+        return names[index];
+    }
+    tTJSVariant string(tTJSBinaryStream& s, tjs_int32 idx)
+    {
+        const auto& offsets = resource->stringsOffset;
+        if (idx < 0 || static_cast<size_t>(idx) >= offsets.size())
+            return tTJSVariant();
+        if (stringsBuilt.size() != offsets.size())
+        {
+            strings.assign(offsets.size(), tTJSVariant());
+            stringsBuilt.assign(offsets.size(), 0);
+        }
+        if (!stringsBuilt[idx])
+        {
+            s.SetPosition(resource->header.offsetStringsData + offsets[idx]);
+            std::string str;
+            const bool terminated = ReadNulTerminatedBlock(&s, str);
+            // As in EnsureTJSStringTable: a string cut off by the end of the
+            // data is empty.
+            strings[idx] = tTJSVariant(terminated ? str : std::string());
+            stringsBuilt[idx] = 1;
+        }
+        return strings[idx];
+    }
+    iTJSDispatch2* newContainer(bool isArray, uint32_t objOffset)
+    {
+        auto self = shared_from_this();
+        auto fill = [self, objOffset](iTJSDispatch2* container) {
+            self->fillLazy(container, objOffset);
+        };
+        return isArray ? TJSCreateLazyArrayObject(std::move(fill))
+                       : TJSCreateLazyDictionaryObject(std::move(fill));
+    }
+    void fillLazy(iTJSDispatch2* node, uint32_t objOffset)
+    {
+        // A cursor of its own: other fills may run while this one reads children.
+        EmoteReadOnlyStream cursor(resource);
+        cursor.SetPosition(objOffset);
+        const int8_t typeByte = cursor.ReadI8LE();
+        fillContainer(node, cursor, typeByte);
+    }
+    // The container's type byte has been read from s; reads the members.
+    void fillContainer(iTJSDispatch2* array, tTJSBinaryStream& s, int8_t typeByte)
+    {
+        switch (static_cast<PSB::PSBObjType>(typeByte))
+        {
+            case PSB::PSBObjType::ArrayN1:
+            case PSB::PSBObjType::ArrayN2:
+            case PSB::PSBObjType::ArrayN3:
+            case PSB::PSBObjType::ArrayN4:
+            case PSB::PSBObjType::ArrayN5:
+            case PSB::PSBObjType::ArrayN6:
+            case PSB::PSBObjType::ArrayN7:
+            case PSB::PSBObjType::ArrayN8:
+            {
+                std::vector<tjs_uint32> tmp;
+                PSB::parsePSBArray(&tmp, typeByte - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1,
+                                   &s);
+                tTJSArrayNI* arrayInstance = nullptr;
+                if (TJS_SUCCEEDED(array->NativeInstanceSupport(TJS_NIS_GETINSTANCE, TJSGetArrayClassID(),
+                        reinterpret_cast<iTJSNativeInstance**>(&arrayInstance))) && arrayInstance)
+                    arrayInstance->Items.reserve(std::max(arrayInstance->Items.size(), tmp.size()));
+                tjs_int index = 0;
+                for (auto i : tmp)
+                {
+                    tTJSVariant tmp(static_cast<tjs_int32>(i));
+                    if (arrayInstance && arrayInstance->Items.size() == static_cast<size_t>(index) &&
+                        array->IsValid(0, nullptr, nullptr, array) == TJS_S_TRUE)
+                        static_cast<tTJSArrayObject*>(array)->Add(arrayInstance, tmp);
+                    else
+                        array->PropSetByNum(TJS_MEMBERENSURE | TJS_IGNOREPROP, index, &tmp, array);
+                    ++index;
+                }
+                break;
+            }
+            case PSB::PSBObjType::List:
+            {
+                std::vector<tjs_uint32> _objsOffset;
+                tjs_uint32 _tmpOffset = readListInfo(s, &_objsOffset);
+                tTJSArrayNI* arrayInstance = nullptr;
+                if (TJS_SUCCEEDED(array->NativeInstanceSupport(TJS_NIS_GETINSTANCE, TJSGetArrayClassID(),
+                        reinterpret_cast<iTJSNativeInstance**>(&arrayInstance))) && arrayInstance)
+                    arrayInstance->Items.reserve(std::max(arrayInstance->Items.size(), _objsOffset.size()));
+                tjs_int index = 0;
+                for (auto _offset : _objsOffset)
+                {
+                    tTJSVariant obj = read(s, _tmpOffset + _offset);
+                    if (arrayInstance && arrayInstance->Items.size() == static_cast<size_t>(index) &&
+                        array->IsValid(0, nullptr, nullptr, array) == TJS_S_TRUE)
+                        static_cast<tTJSArrayObject*>(array)->Add(arrayInstance, obj);
+                    else
+                        array->PropSetByNum(TJS_MEMBERENSURE | TJS_IGNOREPROP, index, &obj, array);
+                    ++index;
+                }
+                break;
+            }
+            case PSB::PSBObjType::Objects:
+            {
+                std::vector<tjs_uint32> _objsOffset, _objsNamesIdx;
+                tjs_uint32 _tmpOffset = 0;
+                if (resource->header.version == 1)
+                {
+                    _tmpOffset = readListInfo(s, &_objsOffset);
+                    refreshListInfo(s, &_objsOffset, &_objsNamesIdx);
+                }
+                else
+                {
+                    readListInfo(s, &_objsNamesIdx);
+                    _tmpOffset = readListInfo(s, &_objsOffset);
+                }
+                for (tjs_int i = 0; i < _objsNamesIdx.size(); i++)
+                {
+                    const ttstr& keyName = name(_objsNamesIdx.at(i));
+                    tTJSVariant obj = read(s, _tmpOffset + _objsOffset.at(i));
+                    array->PropSet(TJS_MEMBERENSURE, keyName.c_str(), nullptr, &obj, array);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    tTJSVariant read(tTJSBinaryStream& s, uint32_t _objOffset)
+    {
+        s.SetPosition(_objOffset);
+        auto typeByte = s.ReadI8LE();
+        switch (auto type = static_cast<PSB::PSBObjType>(typeByte))
+        {
+        case PSB::PSBObjType::None:
+            return tTJSVariant();
+            ;
+        case PSB::PSBObjType::Null:
+            return tTJSVariant();
+        case PSB::PSBObjType::False:
+        case PSB::PSBObjType::True:
+            return tTJSVariant(type == PSB::PSBObjType::True);
+        case PSB::PSBObjType::NumberN0:
+            return tTJSVariant(0);
+        case PSB::PSBObjType::NumberN1:
+        {
+            tjs_int8 val8 = 0;
+            s.ReadBuffer(&val8, 1);
+            return tTJSVariant(val8);
+        }
+        case PSB::PSBObjType::NumberN2:
+        {
+            tjs_int16 val16 = 0;
+            s.ReadBuffer(&val16, 2);
+            return tTJSVariant(val16);
+        }
+        case PSB::PSBObjType::NumberN3:
+        {
+            tjs_int32 val32 = 0;
+            s.ReadBuffer(&val32, 3);
+            val32 |= ((val32 & 0x800000) == 0 ? 0 : (tjs_int32)0xFF000000);
+            return tTJSVariant(val32);
+        }
+        case PSB::PSBObjType::NumberN4:
+        {
+            tjs_int32 val32 = 0;
+            s.ReadBuffer(&val32, 4);
+            return tTJSVariant(val32);
+        }
+        case PSB::PSBObjType::NumberN5:
+        {
+            tjs_int64 val64 = 0;
+            s.ReadBuffer(&val64, 5);
+            val64 |= ((val64 & 0x8000000000) == 0 ? 0 : (tjs_int64)0xFFFFFF0000000000);
+            return tTJSVariant(val64);
+        }
+        case PSB::PSBObjType::NumberN6:
+        {
+            tjs_int64 val64 = 0;
+            s.ReadBuffer(&val64, 6);
+            val64 |= ((val64 & 0x800000000000) == 0 ? 0 : (tjs_int64)0xFFFF000000000000);
+            return tTJSVariant(val64);
+        }
+        case PSB::PSBObjType::NumberN7:
+        {
+            tjs_int64 val64 = 0;
+            s.ReadBuffer(&val64, 7);
+            val64 |= ((val64 & 0x80000000000000) == 0 ? 0 : (tjs_int64)0xFF00000000000000);
+            return tTJSVariant(val64);
+        }
+        case PSB::PSBObjType::NumberN8:
+        {
+            tjs_int64 val64 = 0;
+            s.ReadBuffer(&val64, 8);
+            return tTJSVariant(val64);
+        }
+        case PSB::PSBObjType::Float0:
+            return tTJSVariant(0.0f);
+        case PSB::PSBObjType::Float:
+        {
+            tjs_uint8 buffer[4];
+            s.ReadBuffer(buffer, 4);
+            float tmp;
+            std::memcpy(&tmp, buffer, 4);
+            return tTJSVariant((tjs_real)tmp);
+        }
+        case PSB::PSBObjType::Double:
+        {
+            tjs_uint8 buffer[8];
+            s.ReadBuffer(buffer, 8);
+            double tmp;
+            std::memcpy(&tmp, buffer, 8);
+            return tTJSVariant((tjs_real)tmp);
+        }
+            case PSB::PSBObjType::ArrayN1:
+            case PSB::PSBObjType::ArrayN2:
+            case PSB::PSBObjType::ArrayN3:
+            case PSB::PSBObjType::ArrayN4:
+            case PSB::PSBObjType::ArrayN5:
+            case PSB::PSBObjType::ArrayN6:
+            case PSB::PSBObjType::ArrayN7:
+            case PSB::PSBObjType::ArrayN8:
+            case PSB::PSBObjType::List:
+            {
+                iTJSDispatch2* array = newContainer(true, _objOffset);
+                tTJSVariant result(array, array);
+                array->Release();
+                return result;
+            }
+            case PSB::PSBObjType::StringN1:
+            case PSB::PSBObjType::StringN2:
+            case PSB::PSBObjType::StringN3:
+            case PSB::PSBObjType::StringN4:
+            {
+                tjs_int32 idx = 0;
+                s.ReadBuffer(&idx, typeByte - static_cast<tjs_int8>(PSB::PSBObjType::StringN1) + 1);
+                return string(s, idx);
+            }
+            case PSB::PSBObjType::ResourceN1:
+            case PSB::PSBObjType::ResourceN2:
+            case PSB::PSBObjType::ResourceN3:
+            case PSB::PSBObjType::ResourceN4:
+            case PSB::PSBObjType::ExtraChunkN1:
+            case PSB::PSBObjType::ExtraChunkN2:
+            case PSB::PSBObjType::ExtraChunkN3:
+            case PSB::PSBObjType::ExtraChunkN4:
+                return tTJSVariant();
+            case PSB::PSBObjType::Objects:
+            {
+                iTJSDispatch2* dsp = newContainer(false, _objOffset);
+                tTJSVariant result(dsp, dsp);
+                dsp->Release();
+                return result;
+            }
+            default:
+                TVPConsoleLog("unknown psbObjType");
+                return tTJSVariant();
+        }
+    }
+};
 tTJSVariant emotefile::root()
 {
+    // Mikage (GPL-3.0-or-later): hand out the root now and build each
+    // container's members when script first touches it.
+    if (EmoteLazyTrees && filePtr)
+    {
+        std::shared_ptr<const EmoteDecodedResource> resource;
+        if (auto* shared = dynamic_cast<EmoteReadOnlyStream*>(filePtr))
+            resource = shared->Resource();
+        else
+        {
+            if (!_treeResource)
+                _treeResource = SnapshotDecodedResource(false);
+            resource = _treeResource;
+        }
+        if (resource)
+        {
+            auto source = std::make_shared<EmoteTreeSource>(resource);
+            EmoteReadOnlyStream cursor(resource);
+            return source->read(cursor, resource->header.offsetEntries);
+        }
+    }
     // Whole-tree materialization reads the shared string table once instead of
     // once per occurrence. Targeted queries keep the original minimal read set.
     struct FullTreeScope

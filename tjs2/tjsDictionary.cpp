@@ -272,8 +272,17 @@ tTJSNativeInstance* tTJSDictionaryClass::CreateNativeInstance()
     return new tTJSDictionaryNI();
 }
 //---------------------------------------------------------------------------
+// Mikage (GPL-3.0-or-later): lets TJSCreateLazyDictionaryObject build the
+// object through the normal class path with its own tTJSDictionaryObject subclass.
+static tTJSDictionaryObject* (*PendingDictionaryFactory)() = nullptr;
 iTJSDispatch2* tTJSDictionaryClass::CreateBaseTJSObject()
 {
+    if (PendingDictionaryFactory)
+    {
+        auto factory = PendingDictionaryFactory;
+        PendingDictionaryFactory = nullptr;
+        return factory();
+    }
     return new tTJSDictionaryObject();
 }
 //---------------------------------------------------------------------------
@@ -880,6 +889,25 @@ iTJSDispatch2* TJSCreateDictionaryObject(iTJSDispatch2** classout)
     (_dictionaryclass)
         ->CreateNew(0, NULL, NULL, (iTJSDispatch2**)&dictionaryobj, 0, NULL, _dictionaryclass);
     return dictionaryobj;
+}
+//---------------------------------------------------------------------------
+// Mikage (GPL-3.0-or-later): same as TJSCreateDictionaryObject, but the base
+// object comes from factory (used by tjsLazyContainer.cpp).
+iTJSDispatch2* TJSCreateDictionaryObjectWithFactory(tTJSDictionaryObject* (*factory)())
+{
+    PendingDictionaryFactory = factory;
+    iTJSDispatch2* result = nullptr;
+    try
+    {
+        result = TJSCreateDictionaryObject();
+    }
+    catch (...)
+    {
+        PendingDictionaryFactory = nullptr;
+        throw;
+    }
+    PendingDictionaryFactory = nullptr;
+    return result;
 }
 //---------------------------------------------------------------------------
 

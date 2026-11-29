@@ -210,6 +210,8 @@ extern tjs_int32 TJSGetDictionaryClassID();
 // TJSCreateDictionaryObject
 //---------------------------------------------------------------------------
 extern iTJSDispatch2* TJSCreateDictionaryObject(iTJSDispatch2** classout = 0);
+// Mikage (GPL-3.0-or-later): as above, with a subclass instance as the base object.
+extern iTJSDispatch2* TJSCreateDictionaryObjectWithFactory(tTJSDictionaryObject* (*factory)());
 //---------------------------------------------------------------------------
 
 //---------------------------------------------------------------------------

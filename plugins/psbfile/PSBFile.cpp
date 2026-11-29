@@ -5,6 +5,7 @@
 #include "TVPStorage.h"
 #include "UtilStreams.h"
 #include "tjsArray.h"
+#include "tjsLazyContainer.h"
 #include "TVPEvent.h"
 #include "psbsession.h"
 #include "../../core/render/CPUFrameDiagnostics.h"
@@ -15,6 +16,7 @@
 #include <cstring>
 #include <deque>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 namespace
@@ -100,25 +102,578 @@ void TVPFlushPSBDeferredRelease()
 }
 
 //---------------------------------------------------------------------------
+// PSBTreeSource
+//---------------------------------------------------------------------------
+// Mikage (GPL-3.0-or-later): owns the decompressed PSB bytes and the parsed
+// tables, and turns tree nodes into TJS values. In lazy mode a List, Objects
+// or ArrayN node becomes a lazy Array/Dictionary that reads its direct
+// members from the bytes on its first access; its children are lazy again.
+// Lazy fills read through a cursor of their own, so they can interleave.
+//---------------------------------------------------------------------------
+static bool PSBLazyTrees = true;
+
+struct PSBTreeSource : std::enable_shared_from_this<PSBTreeSource>
+{
+    // Owns the bytes. scanResources lets it reference caller memory instead.
+    std::unique_ptr<tTVPMemoryStream> memory;
+    const tjs_uint8* data = nullptr;
+    tjs_uint64 size = 0;
+
+    PSB::PSBHeader header{};
+    std::vector<tjs_uint32> stringsOffset;
+    std::vector<tjs_uint32> namesData;
+    std::vector<tjs_uint32> charset;
+    std::vector<tjs_uint32> nameIndexes;
+    std::vector<ttstr> namesCache;
+    std::vector<tjs_uint32> chunkOffsets;
+    std::vector<tjs_uint32> chunkLengths;
+    std::vector<tjs_uint32> extraChunkOffsets;
+    std::vector<tjs_uint32> extraChunkLengths;
+
+    // Walk modes. scanOnly: only collect resources, build no values.
+    // scanData: while scanning, also build the resource octets.
+    bool lazy = false;
+    bool scanOnly = false;
+    bool scanData = false;
+    // Where read() registers resources; null once the load is over.
+    PSB::PSBMediaInfo* resources = nullptr;
+
+    // String values by string table index; scenario files repeat strings.
+    std::vector<tTJSVariant> stringValues;
+    std::vector<bool> stringBuilt;
+    // Lazy mode: one octet per chunk index, shared by psb:// and the tree.
+    std::unordered_map<tjs_int32, tTJSVariant> chunkOctets;
+
+    // Every array and dictionary of the tree, each with a reference of its
+    // own. Releasing the root then frees only the root's storage, and the
+    // rest goes one container at a time instead of one 125 ms cascade.
+    std::vector<iTJSDispatch2*> containers;
+    // Set by releaseTree: containers made afterwards are not tracked, which
+    // would make a reference cycle with their fill closures.
+    bool released = false;
+    size_t lazyCreated = 0;
+    size_t lazyFilled = 0;
+
+    void bindMemory()
+    {
+        data = static_cast<const tjs_uint8*>(memory->GetInternalBuffer());
+        size = memory->GetSize();
+    }
+    bool parseTables(tTJSBinaryStream& s);
+    tjs_uint32 readListInfo(tTJSBinaryStream& s, std::vector<tjs_uint32>* target);
+    void refreshListInfo(tTJSBinaryStream& s, std::vector<tjs_uint32>* target1,
+                         std::vector<tjs_uint32>* target2);
+    tTJSVariant read(tTJSBinaryStream& s, const ttstr& key, tjs_uint32 objOffset);
+    // The container's type byte has been read from s; reads the members.
+    void fillContainer(iTJSDispatch2* node, tTJSBinaryStream& s, tjs_int8 typeByte);
+    void fillLazy(iTJSDispatch2* node, tjs_uint32 objOffset);
+    iTJSDispatch2* newContainer(bool isArray, tjs_uint32 objOffset);
+    tTJSVariant resourceOctet(tjs_int32 idx, tjs_uint64 offset, tjs_uint32 length);
+};
+
+bool PSBTreeSource::parseTables(tTJSBinaryStream& s)
+{
+    // ReadHeader
+    s.SetPosition(0);
+    if (!header.parsePSBHeader(&s))
+        return false;
+
+    // Encrypted
+    if (header.isEncrypted() && header.getHeaderLength() > s.GetSize())
+    {
+        TVPConsoleLog("psb file is encrypted");
+        return false;
+    }
+    // E-mote exports PSB v4.  The chunk tables v4 adds are parsed below, so
+    // there is no reason to reject the file here.
+    if (header.version > 4)
+    {
+        TVPConsoleLog("not support psb file format version > 4");
+        return false;
+    }
+
+    // Pre Load Strings
+    s.SetPosition(header.offsetStrings);
+    PSB::parsePSBArray(&stringsOffset,
+                       s.ReadI8LE() - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1, &s);
+
+    // Pre Load Names
+    if (header.version == 1)
+    {
+        // don't believe HeaderLength
+        if (header.offsetEncrypt >= s.GetSize())
+        {
+            header.offsetEncrypt = header.getHeaderLength();
+        }
+        s.SetPosition(header.offsetEncrypt);
+        PSB::parsePSBArray(
+            &nameIndexes, s.ReadI8LE() - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1, &s);
+        // Load Names
+        namesCache.reserve(nameIndexes.size());
+        for (size_t i = 0; i < nameIndexes.size(); i++)
+        {
+            s.SetPosition(header.offsetNames + nameIndexes[i]);
+            std::string str;
+            tjs_uint8 val8 = 0;
+            while (true)
+            {
+                if (s.Read(&val8, 1) == 0)
+                    break;
+
+                if (val8 == '\0')
+                {
+                    str.append(1, val8);
+                    break;
+                }
+                str.append(1, val8);
+            }
+            namesCache.push_back(str);
+        }
+    }
+    else
+    {
+        s.SetPosition(header.offsetNames);
+        PSB::parsePSBArray(
+            &charset, s.ReadI8LE() - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1, &s);
+        PSB::parsePSBArray(
+            &namesData, s.ReadI8LE() - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1, &s);
+        PSB::parsePSBArray(
+            &nameIndexes, s.ReadI8LE() - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1, &s);
+        // Load Names
+        namesCache.reserve(nameIndexes.size());
+        for (int i = 0; i < nameIndexes.size(); i++)
+        {
+            std::string list;
+            const auto index = nameIndexes[i];
+            // A corrupt table can index past the arrays or loop; such a name
+            // ends where it goes wrong.
+            auto chr = index < namesData.size() ? namesData[index] : 0;
+            for (size_t steps = 0; chr != 0 && steps < namesData.size(); ++steps)
+            {
+                if (chr >= namesData.size())
+                    break;
+                const auto code = namesData[chr];
+                if (code >= charset.size())
+                    break;
+                const auto d = charset[code];
+                const auto realChr = chr - d;
+                chr = code;
+                list.append(1, realChr);
+            }
+            std::reverse(list.begin(), list.end());
+            namesCache.push_back(list);
+        }
+    }
+
+    // Pre Load Resources (Chunks)
+    s.SetPosition(header.offsetChunkOffsets);
+    PSB::parsePSBArray(&chunkOffsets,
+                       s.ReadI8LE() - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1, &s);
+    s.SetPosition(header.offsetChunkLengths);
+    PSB::parsePSBArray(&chunkLengths,
+                       s.ReadI8LE() - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1, &s);
+
+    if (header.version >= 4 && header.offsetExtraChunkOffsets &&
+        header.offsetExtraChunkOffsets < s.GetSize())
+    {
+        // Pre Load Extra Resources (Chunks)
+        s.SetPosition(header.offsetExtraChunkOffsets);
+        PSB::parsePSBArray(
+            &extraChunkOffsets,
+            s.ReadI8LE() - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1, &s);
+        s.SetPosition(header.offsetExtraChunkLengths);
+        PSB::parsePSBArray(
+            &extraChunkLengths,
+            s.ReadI8LE() - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1, &s);
+    }
+
+    return true;
+}
+
+tjs_uint32 PSBTreeSource::readListInfo(tTJSBinaryStream& s, std::vector<tjs_uint32>* target)
+{
+    PSB::parsePSBArray(
+        target, s.ReadI8LE() - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1, &s);
+    return s.GetPosition();
+}
+
+void PSBTreeSource::refreshListInfo(tTJSBinaryStream& s, std::vector<tjs_uint32>* target1,
+                                    std::vector<tjs_uint32>* target2)
+{
+    // v1 objects store each entry as a 32-bit name index followed by the
+    // value.
+    target2->resize(target1->size());
+    tjs_uint32 basePose = s.GetPosition();
+    for (tjs_uint32 i = 0; i < target1->size(); i++)
+    {
+        s.SetPosition(basePose + target1->at(i));
+        target2->at(i) = s.ReadI32LE();
+        target1->at(i) += 4;
+    }
+}
+
+tTJSVariant PSBTreeSource::resourceOctet(tjs_int32 idx, tjs_uint64 offset, tjs_uint32 length)
+{
+    if (!lazy)
+        return tTJSVariant(data + offset, length);
+    // One octet per chunk: psb:// and every tree occurrence share its bytes.
+    auto found = chunkOctets.find(idx);
+    if (found != chunkOctets.end())
+        return found->second;
+    tTJSVariant octet(data + offset, length);
+    chunkOctets.emplace(idx, octet);
+    return octet;
+}
+
+iTJSDispatch2* PSBTreeSource::newContainer(bool isArray, tjs_uint32 objOffset)
+{
+    iTJSDispatch2* node;
+    if (lazy)
+    {
+        // The closure keeps the source (and its bytes) alive until it runs.
+        auto self = shared_from_this();
+        auto fill = [self, objOffset](iTJSDispatch2* container) {
+            self->fillLazy(container, objOffset);
+        };
+        node = isArray ? TJSCreateLazyArrayObject(std::move(fill))
+                       : TJSCreateLazyDictionaryObject(std::move(fill));
+        ++lazyCreated;
+    }
+    else
+    {
+        node = isArray ? TJSCreateArrayObject() : TJSCreateDictionaryObject();
+    }
+    if (!released)
+    {
+        node->AddRef();
+        containers.push_back(node);
+    }
+    return node;
+}
+
+void PSBTreeSource::fillLazy(iTJSDispatch2* node, tjs_uint32 objOffset)
+{
+    ++lazyFilled;
+    // A cursor of its own: other fills may run while this one reads children.
+    tTVPMemoryStream cursor(data, (tjs_uint)size);
+    cursor.SetPosition(objOffset);
+    const tjs_int8 typeByte = cursor.ReadI8LE();
+    fillContainer(node, cursor, typeByte);
+}
+
+void PSBTreeSource::fillContainer(iTJSDispatch2* node, tTJSBinaryStream& s, tjs_int8 typeByte)
+{
+    switch (static_cast<PSB::PSBObjType>(typeByte))
+    {
+        case PSB::PSBObjType::ArrayN1:
+        case PSB::PSBObjType::ArrayN2:
+        case PSB::PSBObjType::ArrayN3:
+        case PSB::PSBObjType::ArrayN4:
+        case PSB::PSBObjType::ArrayN5:
+        case PSB::PSBObjType::ArrayN6:
+        case PSB::PSBObjType::ArrayN7:
+        case PSB::PSBObjType::ArrayN8:
+        {
+            std::vector<tjs_uint32> tmp;
+            PSB::parsePSBArray(&tmp, typeByte - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1,
+                               &s);
+            for (tjs_int i = 0; i < (tjs_int)tmp.size(); i++)
+            {
+                tTJSVariant value(static_cast<tjs_int32>(tmp[i]));
+                node->PropSetByNum(TJS_MEMBERENSURE, i, &value, node);
+            }
+            break;
+        }
+        case PSB::PSBObjType::List:
+        {
+            std::vector<tjs_uint32> _objsOffset;
+            tjs_uint32 _tmpOffset = readListInfo(s, &_objsOffset);
+            for (tjs_int i = 0; i < (tjs_int)_objsOffset.size(); i++)
+            {
+                tTJSVariant obj = read(s, ttstr(), _tmpOffset + _objsOffset[i]);
+                node->PropSetByNum(TJS_MEMBERENSURE, i, &obj, node);
+            }
+            break;
+        }
+        case PSB::PSBObjType::Objects:
+        {
+            std::vector<tjs_uint32> _objsOffset, _objsNamesIdx;
+            tjs_uint32 _tmpOffset = 0;
+            if (header.version == 1)
+            {
+                _tmpOffset = readListInfo(s, &_objsOffset);
+                refreshListInfo(s, &_objsOffset, &_objsNamesIdx);
+            }
+            else
+            {
+                readListInfo(s, &_objsNamesIdx);
+                _tmpOffset = readListInfo(s, &_objsOffset);
+            }
+            for (tjs_int i = 0; i < _objsNamesIdx.size(); i++)
+            {
+                const ttstr& keyName = namesCache.at(_objsNamesIdx.at(i));
+                tTJSVariant obj = read(s, keyName, _tmpOffset + _objsOffset.at(i));
+                // The shared name string carries its hash, and every
+                // dictionary with this key references it instead of a copy.
+                tTJSVariantString* name = keyName.AsVariantStringNoAddRef();
+                if (!name || TJS_FAILED(node->PropSetByVS(TJS_MEMBERENSURE, name, &obj, node)))
+                    node->PropSet(TJS_MEMBERENSURE, keyName.c_str(), nullptr, &obj, node);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+tTJSVariant PSBTreeSource::read(tTJSBinaryStream& s, const ttstr& key, tjs_uint32 _objOffset)
+{
+    s.SetPosition(_objOffset);
+    auto typeByte = s.ReadI8LE();
+    switch (auto type = static_cast<PSB::PSBObjType>(typeByte))
+    {
+        case PSB::PSBObjType::None:
+            return tTJSVariant();
+            ;
+        case PSB::PSBObjType::Null:
+            return tTJSVariant();
+        case PSB::PSBObjType::False:
+        case PSB::PSBObjType::True:
+            return tTJSVariant(type == PSB::PSBObjType::True);
+        case PSB::PSBObjType::NumberN0:
+            return tTJSVariant(0);
+        case PSB::PSBObjType::NumberN1:
+        {
+            tjs_int8 val8 = 0;
+            s.ReadBuffer(&val8, 1);
+            return tTJSVariant(val8);
+        }
+        case PSB::PSBObjType::NumberN2:
+        {
+            tjs_int16 val16 = 0;
+            s.ReadBuffer(&val16, 2);
+            return tTJSVariant(val16);
+        }
+        case PSB::PSBObjType::NumberN3:
+        {
+            tjs_int32 val32 = 0;
+            s.ReadBuffer(&val32, 3);
+            val32 |= ((val32 & 0x800000) == 0 ? 0 : (tjs_int32)0xFF000000);
+            return tTJSVariant(val32);
+        }
+        case PSB::PSBObjType::NumberN4:
+        {
+            tjs_int32 val32 = 0;
+            s.ReadBuffer(&val32, 4);
+            return tTJSVariant(val32);
+        }
+        case PSB::PSBObjType::NumberN5:
+        {
+            tjs_int64 val64 = 0;
+            s.ReadBuffer(&val64, 5);
+            val64 |= ((val64 & 0x8000000000) == 0 ? 0 : (tjs_int64)0xFFFFFF0000000000);
+            return tTJSVariant(val64);
+        }
+        case PSB::PSBObjType::NumberN6:
+        {
+            tjs_int64 val64 = 0;
+            s.ReadBuffer(&val64, 6);
+            val64 |= ((val64 & 0x800000000000) == 0 ? 0 : (tjs_int64)0xFFFF000000000000);
+            return tTJSVariant(val64);
+        }
+        case PSB::PSBObjType::NumberN7:
+        {
+            tjs_int64 val64 = 0;
+            s.ReadBuffer(&val64, 7);
+            val64 |= ((val64 & 0x80000000000000) == 0 ? 0 : (tjs_int64)0xFF00000000000000);
+            return tTJSVariant(val64);
+        }
+        case PSB::PSBObjType::NumberN8:
+        {
+            tjs_int64 val64 = 0;
+            s.ReadBuffer(&val64, 8);
+            return tTJSVariant(val64);
+        }
+        case PSB::PSBObjType::Float0:
+            return tTJSVariant(0.0f);
+        case PSB::PSBObjType::Float:
+        {
+            tjs_uint8 buffer[4];
+            s.ReadBuffer(buffer, 4);
+            float tmp;
+            std::memcpy(&tmp, buffer, 4);
+            return tTJSVariant((tjs_real)tmp);
+        }
+        case PSB::PSBObjType::Double:
+        {
+            tjs_uint8 buffer[8];
+            s.ReadBuffer(buffer, 8);
+            double tmp;
+            std::memcpy(&tmp, buffer, 8);
+            return tTJSVariant((tjs_real)tmp);
+        }
+        case PSB::PSBObjType::ArrayN1:
+        case PSB::PSBObjType::ArrayN2:
+        case PSB::PSBObjType::ArrayN3:
+        case PSB::PSBObjType::ArrayN4:
+        case PSB::PSBObjType::ArrayN5:
+        case PSB::PSBObjType::ArrayN6:
+        case PSB::PSBObjType::ArrayN7:
+        case PSB::PSBObjType::ArrayN8:
+        {
+            if (scanOnly)
+                return tTJSVariant();
+            iTJSDispatch2* array = newContainer(true, _objOffset);
+            // Eager: read the members now. Lazy: on the first access.
+            if (!lazy)
+                fillContainer(array, s, typeByte);
+            tTJSVariant result(array, array);
+            array->Release();
+            return result;
+        }
+        case PSB::PSBObjType::StringN1:
+        case PSB::PSBObjType::StringN2:
+        case PSB::PSBObjType::StringN3:
+        case PSB::PSBObjType::StringN4:
+        {
+            if (scanOnly)
+                return tTJSVariant();
+            tjs_int32 idx = 0;
+            s.ReadBuffer(&idx, typeByte - static_cast<tjs_int8>(PSB::PSBObjType::StringN1) + 1);
+            if (idx < 0 || (size_t)idx >= stringsOffset.size())
+                return tTJSVariant("");
+            if (stringBuilt.size() != stringsOffset.size())
+            {
+                stringValues.assign(stringsOffset.size(), tTJSVariant());
+                stringBuilt.assign(stringsOffset.size(), false);
+            }
+            if (stringBuilt[idx])
+                return stringValues[idx];
+            // A string runs to its NUL; one cut off by the end of the file
+            // reads as empty, as before.
+            tTJSVariant value("");
+            const tjs_uint64 start = (tjs_uint64)header.offsetStringsData + stringsOffset[idx];
+            if (start < size)
+            {
+                const auto* begin = reinterpret_cast<const char*>(data + start);
+                if (const auto* end = static_cast<const char*>(std::memchr(begin, 0, (size_t)(size - start))))
+                    value = tTJSVariant(ttstr(std::string(begin, end)));
+            }
+            stringValues[idx] = value;
+            stringBuilt[idx] = true;
+            return value;
+        }
+        case PSB::PSBObjType::ResourceN1:
+        case PSB::PSBObjType::ResourceN2:
+        case PSB::PSBObjType::ResourceN3:
+        case PSB::PSBObjType::ResourceN4:
+        {
+            if (key.IsEmpty())
+                return tTJSVariant();
+
+            tjs_int32 idx = 0;
+            s.ReadBuffer(&idx, typeByte - static_cast<tjs_int8>(PSB::PSBObjType::ResourceN1) + 1);
+            if (idx < 0 || (size_t)idx >= chunkOffsets.size() || (size_t)idx >= chunkLengths.size())
+                return tTJSVariant();
+            const tjs_uint64 offset = (tjs_uint64)header.offsetChunkData + chunkOffsets[idx];
+            const tjs_uint32 length = chunkLengths[idx];
+            if (offset + length > size)
+                return tTJSVariant();
+            // Scripts expect the resource bytes in the tree. psb:// shares
+            // this octet rather than keeping its own copy.
+            tTJSVariant ret;
+            if (!scanOnly || scanData)
+                ret = resourceOctet(idx, offset, length);
+            // The first entry for a key wins, as before. A lazy fill reads
+            // the tree after registration, with resources already null.
+            if (resources)
+                resources->_resources.emplace(
+                    key, PSB::PSBMediaInfo::PSBMediaItemInfo{(tjs_uint32)offset, length, ret});
+            return ret;
+        }
+        case PSB::PSBObjType::ExtraChunkN1:
+        case PSB::PSBObjType::ExtraChunkN2:
+        case PSB::PSBObjType::ExtraChunkN3:
+        case PSB::PSBObjType::ExtraChunkN4:
+        {
+            if (key.IsEmpty() || !resources)
+                return tTJSVariant();
+
+            tjs_int32 idx = 0;
+            s.ReadBuffer(&idx, typeByte - static_cast<tjs_int8>(PSB::PSBObjType::ExtraChunkN1) + 1);
+
+            if (idx < 0 || (size_t)idx >= extraChunkOffsets.size() || (size_t)idx >= extraChunkLengths.size() ||
+                resources->_resources.count(key))
+                return tTJSVariant();
+            const tjs_uint64 offset = (tjs_uint64)header.offsetExtraChunkData + extraChunkOffsets[idx];
+            const tjs_uint32 length = extraChunkLengths[idx];
+            if (offset + length > size)
+                return tTJSVariant();
+            // The tree has no value for extra chunks. psb:// keeps this copy
+            // while the owner is alive, so opens need not read the file.
+            tTJSVariant extra;
+            if (!scanOnly || scanData)
+                extra = tTJSVariant(data + offset, length);
+            resources->_resources.emplace(
+                key, PSB::PSBMediaInfo::PSBMediaItemInfo{(tjs_uint32)offset, length, extra});
+            return tTJSVariant();
+        }
+        case PSB::PSBObjType::List:
+        {
+            if (scanOnly)
+            {
+                std::vector<tjs_uint32> _objsOffset;
+                tjs_uint32 _tmpOffset = readListInfo(s, &_objsOffset);
+                for (auto _offset : _objsOffset)
+                    read(s, ttstr(), _tmpOffset + _offset);
+                return tTJSVariant();
+            }
+            iTJSDispatch2* array = newContainer(true, _objOffset);
+            if (!lazy)
+                fillContainer(array, s, typeByte);
+            tTJSVariant result(array, array);
+            array->Release();
+            return result;
+        }
+        case PSB::PSBObjType::Objects:
+        {
+            if (scanOnly)
+            {
+                std::vector<tjs_uint32> _objsOffset, _objsNamesIdx;
+                tjs_uint32 _tmpOffset = 0;
+                if (header.version == 1)
+                {
+                    _tmpOffset = readListInfo(s, &_objsOffset);
+                    refreshListInfo(s, &_objsOffset, &_objsNamesIdx);
+                }
+                else
+                {
+                    readListInfo(s, &_objsNamesIdx);
+                    _tmpOffset = readListInfo(s, &_objsOffset);
+                }
+                for (tjs_int i = 0; i < _objsNamesIdx.size(); i++)
+                    read(s, namesCache.at(_objsNamesIdx.at(i)), _tmpOffset + _objsOffset.at(i));
+                return tTJSVariant();
+            }
+            iTJSDispatch2* dsp = newContainer(false, _objOffset);
+            if (!lazy)
+                fillContainer(dsp, s, typeByte);
+            tTJSVariant result(dsp, dsp);
+            dsp->Release();
+            return result;
+        }
+        default:
+            TVPConsoleLog("unknown psbObjType");
+            return tTJSVariant();
+    }
+}
+
+//---------------------------------------------------------------------------
 // tTJSNI_PsbFile : PsbFile TJS native instance
 //---------------------------------------------------------------------------
 tTJSNI_PsbFile::tTJSNI_PsbFile()
 {
     Owner = NULL;
-    _header.version = 0;
-    _header.encrypt = 0;
-    _header.offsetEncrypt = 0;
-    _header.offsetNames = 0;
-    _header.offsetStrings = 0;
-    _header.offsetStringsData = 0;
-    _header.offsetChunkOffsets = 0;
-    _header.offsetChunkLengths = 0;
-    _header.offsetChunkData = 0;
-    _header.offsetEntries = 0;
-    _header.checksum = 0;
-    _header.offsetExtraChunkOffsets = 0;
-    _header.offsetExtraChunkLengths = 0;
-    _header.offsetExtraChunkData = 0;
 }
 tjs_error tTJSNI_PsbFile::Construct(tjs_int numparams, tTJSVariant** param, iTJSDispatch2* tjs_obj)
 {
@@ -129,7 +684,6 @@ tjs_error tTJSNI_PsbFile::Construct(tjs_int numparams, tTJSVariant** param, iTJS
 void tTJSNI_PsbFile::Invalidate()
 {
     krkrsdl3::cpu_frame::EventScope cpuInvalidate(krkrsdl3::cpu_frame::Kind::PSBInvalidate);
-    releaseLoad();
     detachMedia();
     _resources._resources.clear();
     // The tree is released by Destruct, inside the PSBDestroy scope.
@@ -141,17 +695,17 @@ void tTJSNI_PsbFile::releaseTree()
 {
     // Every container still holds its own reference, so this frees nothing.
     _root.Clear();
-    DeferredRelease().Add(_containers);
-    _stringValues.clear();
-    _stringBuilt.clear();
-}
-
-void tTJSNI_PsbFile::releaseLoad()
-{
-    delete filePtr;
-    filePtr = nullptr;
-    fileData = nullptr;
-    fileSize = 0;
+    if (_source)
+    {
+        // Mikage (GPL-3.0-or-later): lazy nodes that a script still holds keep
+        // the source (and its bytes) alive; they are no longer tracked.
+        if (_source->lazyCreated)
+            TVPConsoleLog("psb.lazy created=%d filled=%d", (int)_source->lazyCreated,
+                          (int)_source->lazyFilled);
+        _source->released = true;
+        DeferredRelease().Add(_source->containers);
+        _source.reset();
+    }
 }
 
 void tTJSNI_PsbFile::detachMedia()
@@ -248,132 +802,6 @@ bool tTJSNI_PsbFile::load(const ttstr& filePath)
     return loadFromStream(_filePtr, filePath);
 }
 
-bool tTJSNI_PsbFile::parseTables()
-{
-    // ReadHeader
-    filePtr->SetPosition(0);
-    if (!_header.parsePSBHeader(filePtr))
-        return false;
-
-    // Encrypted
-    if (_header.isEncrypted() && _header.getHeaderLength() > filePtr->GetSize())
-    {
-        TVPConsoleLog("psb file is encrypted");
-        return false;
-    }
-    // E-mote exports PSB v4.  The chunk tables v4 adds are parsed below, so
-    // there is no reason to reject the file here.
-    if (_header.version > 4)
-    {
-        TVPConsoleLog("not support psb file format version > 4");
-        return false;
-    }
-
-    // Pre Load Strings
-    filePtr->SetPosition(_header.offsetStrings);
-    PSB::parsePSBArray(&stringsOffset,
-                       filePtr->ReadI8LE() - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1,
-                       filePtr);
-
-    // Pre Load Names
-    if (_header.version == 1)
-    {
-        // don't believe HeaderLength
-        if (_header.offsetEncrypt >= filePtr->GetSize())
-        {
-            _header.offsetEncrypt = _header.getHeaderLength();
-        }
-        filePtr->SetPosition(_header.offsetEncrypt);
-        PSB::parsePSBArray(
-            &nameIndexes, filePtr->ReadI8LE() - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1,
-            filePtr);
-        // Load Names
-        namesCache.reserve(nameIndexes.size());
-        for (size_t i = 0; i < nameIndexes.size(); i++)
-        {
-            filePtr->SetPosition(_header.offsetNames + nameIndexes[i]);
-            std::string str;
-            tjs_uint8 val8 = 0;
-            while (true)
-            {
-                if (filePtr->Read(&val8, 1) == 0)
-                    break;
-
-                if (val8 == '\0')
-                {
-                    str.append(1, val8);
-                    break;
-                }
-                str.append(1, val8);
-            }
-            namesCache.push_back(str);
-        }
-    }
-    else
-    {
-        filePtr->SetPosition(_header.offsetNames);
-        PSB::parsePSBArray(
-            &charset, filePtr->ReadI8LE() - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1,
-            filePtr);
-        PSB::parsePSBArray(
-            &namesData, filePtr->ReadI8LE() - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1,
-            filePtr);
-        PSB::parsePSBArray(
-            &nameIndexes, filePtr->ReadI8LE() - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1,
-            filePtr);
-        // Load Names
-        namesCache.reserve(nameIndexes.size());
-        for (int i = 0; i < nameIndexes.size(); i++)
-        {
-            std::string list;
-            const auto index = nameIndexes[i];
-            // A corrupt table can index past the arrays or loop; such a name
-            // ends where it goes wrong.
-            auto chr = index < namesData.size() ? namesData[index] : 0;
-            for (size_t steps = 0; chr != 0 && steps < namesData.size(); ++steps)
-            {
-                if (chr >= namesData.size())
-                    break;
-                const auto code = namesData[chr];
-                if (code >= charset.size())
-                    break;
-                const auto d = charset[code];
-                const auto realChr = chr - d;
-                chr = code;
-                list.append(1, realChr);
-            }
-            std::reverse(list.begin(), list.end());
-            namesCache.push_back(list);
-        }
-    }
-
-    // Pre Load Resources (Chunks)
-    filePtr->SetPosition(_header.offsetChunkOffsets);
-    PSB::parsePSBArray(&chunkOffsets,
-                       filePtr->ReadI8LE() - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1,
-                       filePtr);
-    filePtr->SetPosition(_header.offsetChunkLengths);
-    PSB::parsePSBArray(&chunkLengths,
-                       filePtr->ReadI8LE() - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1,
-                       filePtr);
-
-    if (_header.version >= 4 && _header.offsetExtraChunkOffsets &&
-        _header.offsetExtraChunkOffsets < filePtr->GetSize())
-    {
-        // Pre Load Extra Resources (Chunks)
-        filePtr->SetPosition(_header.offsetExtraChunkOffsets);
-        PSB::parsePSBArray(
-            &extraChunkOffsets,
-            filePtr->ReadI8LE() - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1, filePtr);
-        filePtr->SetPosition(_header.offsetExtraChunkLengths);
-        PSB::parsePSBArray(
-            &extraChunkLengths,
-            filePtr->ReadI8LE() - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1, filePtr);
-    }
-
-    return true;
-}
-
 bool tTJSNI_PsbFile::loadFromStream(tTJSBinaryStream* _filePtr, const ttstr& filePath)
 {
     krkrsdl3::cpu_frame::EventScope cpuLoad(krkrsdl3::cpu_frame::Kind::PSBLoad);
@@ -385,17 +813,7 @@ bool tTJSNI_PsbFile::loadFromStream(tTJSBinaryStream* _filePtr, const ttstr& fil
     // The psb:// entry this instance registered stays until the new parse
     // succeeds and replaces it. A failed parse removes it: the tree is gone,
     // so psb:// must not keep serving the previous file.
-    releaseLoad();
     _resources._resources.clear();
-    stringsOffset.clear();
-    namesData.clear();
-    charset.clear();
-    nameIndexes.clear();
-    namesCache.clear();
-    chunkOffsets.clear();
-    chunkLengths.clear();
-    extraChunkOffsets.clear();
-    extraChunkLengths.clear();
     releaseTree();
 
     cpuLoad.SetWorkBytes(_filePtr->GetSize());
@@ -415,43 +833,65 @@ bool tTJSNI_PsbFile::loadFromStream(tTJSBinaryStream* _filePtr, const ttstr& fil
         cpuLoad.Finish(true);
         return false;
     }
-    filePtr = memory;
-    fileData = static_cast<const tjs_uint8*>(memory->GetInternalBuffer());
-    fileSize = memory->GetSize();
+    auto source = std::make_shared<PSBTreeSource>();
+    source->memory.reset(memory);
+    source->bindMemory();
+    source->lazy = PSBLazyTrees;
 
     {
         krkrsdl3::cpu_frame::EventScope cpuTables(krkrsdl3::cpu_frame::Kind::PSBTables);
-        if (!parseTables())
+        if (!source->parseTables(*memory))
         {
-            releaseLoad();
             dropMedia();
             cpuTables.Finish(true);
             cpuLoad.Finish(true);
             return false;
         }
     }
-    _stringValues.assign(stringsOffset.size(), tTJSVariant());
-    _stringBuilt.assign(stringsOffset.size(), false);
+    _source = source;
 
     // Time only the outer materialization, not each recursive node/dispatch.
     try
     {
         krkrsdl3::cpu_frame::EventScope cpuMaterialize(krkrsdl3::cpu_frame::Kind::PSBMaterialize);
-        _root = readAllObjs("root", _header.offsetEntries);
+        if (source->lazy)
+        {
+            // Mikage (GPL-3.0-or-later): register every psb:// resource now,
+            // without building the tree;
+            // the tree itself is read container by container on first use.
+            source->scanOnly = true;
+            source->scanData = true;
+            source->resources = &_resources;
+            source->read(*memory, "root", source->header.offsetEntries);
+            source->scanOnly = false;
+            source->scanData = false;
+            source->resources = nullptr;
+            _root = source->read(*memory, "root", source->header.offsetEntries);
+        }
+        else
+        {
+            source->resources = &_resources;
+            _root = source->read(*memory, "root", source->header.offsetEntries);
+            source->resources = nullptr;
+        }
     }
     catch (...)
     {
-        releaseLoad();
         releaseTree();
         _resources._resources.clear();
         dropMedia();
         throw;
     }
-    _stringValues.clear();
-    _stringBuilt.clear();
-    // The tree is complete and holds every resource as an octet; the
-    // decompressed file is no longer needed.
-    releaseLoad();
+    if (!source->lazy)
+    {
+        // The tree is complete and holds every resource as an octet; the
+        // decompressed file is no longer needed.
+        source->memory.reset();
+        source->data = nullptr;
+        source->size = 0;
+        source->stringValues.clear();
+        source->stringBuilt.clear();
+    }
     // add To media
     if (psbVar != nullptr && !filePath.IsEmpty())
     {
@@ -475,316 +915,34 @@ bool tTJSNI_PsbFile::scanResources(const tjs_uint8* data, tjs_uint64 size, PSB::
 {
     if (!data || size > 0xFFFFFFFFull)
         return false;
-    // A private parser, never registered: Owner stays null and _mediaKey
-    // empty, so neither its parse nor its destruction touches psb://.
-    tTJSNI_PsbFile scanner;
-    scanner._scanOnly = true;
+    // A private reader, never registered: no instance, so neither its parse
+    // nor its destruction touches psb://.
+    PSBTreeSource scanner;
+    scanner.scanOnly = true;
     // The stream only references data; several scans may share it.
-    scanner.filePtr = new tTVPMemoryStream(data, (tjs_uint)size);
-    scanner.fileData = data;
-    scanner.fileSize = size;
+    scanner.memory.reset(new tTVPMemoryStream(data, (tjs_uint)size));
+    scanner.bindMemory();
+    PSB::PSBMediaInfo found;
+    scanner.resources = &found;
     bool ok = false;
     try
     {
-        ok = scanner.parseTables();
+        ok = scanner.parseTables(*scanner.memory);
         if (ok)
-            scanner.readAllObjs("root", scanner._header.offsetEntries);
+            scanner.read(*scanner.memory, "root", scanner.header.offsetEntries);
     }
     catch (...)
     {
         ok = false;
     }
-    scanner.releaseLoad();
     if (ok)
-        out._resources = std::move(scanner._resources._resources);
+        out._resources = std::move(found._resources);
     return ok;
 }
 
 tTJSVariant tTJSNI_PsbFile::root()
 {
     return _root;
-}
-
-tjs_uint32 tTJSNI_PsbFile::readListInfo(std::vector<tjs_uint32>* target)
-{
-    PSB::parsePSBArray(
-        target, filePtr->ReadI8LE() - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1, filePtr);
-    return filePtr->GetPosition();
-}
-
-void tTJSNI_PsbFile::refreshListInfo(std::vector<tjs_uint32>* target1,
-                                     std::vector<tjs_uint32>* target2)
-{
-    // v1 objects store each entry as a 32-bit name index followed by the
-    // value.
-    target2->resize(target1->size());
-    tjs_uint32 basePose = filePtr->GetPosition();
-    for (tjs_uint32 i = 0; i < target1->size(); i++)
-    {
-        filePtr->SetPosition(basePose + target1->at(i));
-        target2->at(i) = filePtr->ReadI32LE();
-        target1->at(i) += 4;
-    }
-}
-
-tTJSVariant tTJSNI_PsbFile::readAllObjs(const ttstr& key, tjs_uint32 _objOffset)
-{
-    filePtr->SetPosition(_objOffset);
-    auto typeByte = filePtr->ReadI8LE();
-    switch (auto type = static_cast<PSB::PSBObjType>(typeByte))
-    {
-        case PSB::PSBObjType::None:
-            return tTJSVariant();
-            ;
-        case PSB::PSBObjType::Null:
-            return tTJSVariant();
-        case PSB::PSBObjType::False:
-        case PSB::PSBObjType::True:
-            return tTJSVariant(type == PSB::PSBObjType::True);
-        case PSB::PSBObjType::NumberN0:
-            return tTJSVariant(0);
-        case PSB::PSBObjType::NumberN1:
-        {
-            tjs_int8 val8 = 0;
-            filePtr->ReadBuffer(&val8, 1);
-            return tTJSVariant(val8);
-        }
-        case PSB::PSBObjType::NumberN2:
-        {
-            tjs_int16 val16 = 0;
-            filePtr->ReadBuffer(&val16, 2);
-            return tTJSVariant(val16);
-        }
-        case PSB::PSBObjType::NumberN3:
-        {
-            tjs_int32 val32 = 0;
-            filePtr->ReadBuffer(&val32, 3);
-            val32 |= ((val32 & 0x800000) == 0 ? 0 : (tjs_int32)0xFF000000);
-            return tTJSVariant(val32);
-        }
-        case PSB::PSBObjType::NumberN4:
-        {
-            tjs_int32 val32 = 0;
-            filePtr->ReadBuffer(&val32, 4);
-            return tTJSVariant(val32);
-        }
-        case PSB::PSBObjType::NumberN5:
-        {
-            tjs_int64 val64 = 0;
-            filePtr->ReadBuffer(&val64, 5);
-            val64 |= ((val64 & 0x8000000000) == 0 ? 0 : (tjs_int64)0xFFFFFF0000000000);
-            return tTJSVariant(val64);
-        }
-        case PSB::PSBObjType::NumberN6:
-        {
-            tjs_int64 val64 = 0;
-            filePtr->ReadBuffer(&val64, 6);
-            val64 |= ((val64 & 0x800000000000) == 0 ? 0 : (tjs_int64)0xFFFF000000000000);
-            return tTJSVariant(val64);
-        }
-        case PSB::PSBObjType::NumberN7:
-        {
-            tjs_int64 val64 = 0;
-            filePtr->ReadBuffer(&val64, 7);
-            val64 |= ((val64 & 0x80000000000000) == 0 ? 0 : (tjs_int64)0xFF00000000000000);
-            return tTJSVariant(val64);
-        }
-        case PSB::PSBObjType::NumberN8:
-        {
-            tjs_int64 val64 = 0;
-            filePtr->ReadBuffer(&val64, 8);
-            return tTJSVariant(val64);
-        }
-        case PSB::PSBObjType::Float0:
-            return tTJSVariant(0.0f);
-        case PSB::PSBObjType::Float:
-        {
-            tjs_uint8 buffer[4];
-            filePtr->ReadBuffer(buffer, 4);
-            float tmp;
-            std::memcpy(&tmp, buffer, 4);
-            return tTJSVariant((tjs_real)tmp);
-        }
-        case PSB::PSBObjType::Double:
-        {
-            tjs_uint8 buffer[8];
-            filePtr->ReadBuffer(buffer, 8);
-            double tmp;
-            std::memcpy(&tmp, buffer, 8);
-            return tTJSVariant((tjs_real)tmp);
-        }
-        case PSB::PSBObjType::ArrayN1:
-        case PSB::PSBObjType::ArrayN2:
-        case PSB::PSBObjType::ArrayN3:
-        case PSB::PSBObjType::ArrayN4:
-        case PSB::PSBObjType::ArrayN5:
-        case PSB::PSBObjType::ArrayN6:
-        case PSB::PSBObjType::ArrayN7:
-        case PSB::PSBObjType::ArrayN8:
-        {
-            if (_scanOnly)
-                return tTJSVariant();
-            std::vector<tjs_uint32> tmp;
-            PSB::parsePSBArray(&tmp, typeByte - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1,
-                               filePtr);
-            iTJSDispatch2* array = TJSCreateArrayObject();
-            array->AddRef();
-            _containers.push_back(array);
-            for (tjs_int i = 0; i < (tjs_int)tmp.size(); i++)
-            {
-                tTJSVariant value(static_cast<tjs_int32>(tmp[i]));
-                array->PropSetByNum(TJS_MEMBERENSURE, i, &value, array);
-            }
-            tTJSVariant result(array, array);
-            array->Release();
-            return result;
-        }
-        case PSB::PSBObjType::StringN1:
-        case PSB::PSBObjType::StringN2:
-        case PSB::PSBObjType::StringN3:
-        case PSB::PSBObjType::StringN4:
-        {
-            if (_scanOnly)
-                return tTJSVariant();
-            tjs_int32 idx = 0;
-            filePtr->ReadBuffer(&idx,
-                                typeByte - static_cast<tjs_int8>(PSB::PSBObjType::StringN1) + 1);
-            if (idx < 0 || (size_t)idx >= stringsOffset.size())
-                return tTJSVariant("");
-            if (_stringBuilt[idx])
-                return _stringValues[idx];
-            // A string runs to its NUL; one cut off by the end of the file
-            // reads as empty, as before.
-            tTJSVariant value("");
-            const tjs_uint64 start = (tjs_uint64)_header.offsetStringsData + stringsOffset[idx];
-            if (start < fileSize)
-            {
-                const auto* begin = reinterpret_cast<const char*>(fileData + start);
-                if (const auto* end = static_cast<const char*>(std::memchr(begin, 0, (size_t)(fileSize - start))))
-                    value = tTJSVariant(ttstr(std::string(begin, end)));
-            }
-            _stringValues[idx] = value;
-            _stringBuilt[idx] = true;
-            return value;
-        }
-        case PSB::PSBObjType::ResourceN1:
-        case PSB::PSBObjType::ResourceN2:
-        case PSB::PSBObjType::ResourceN3:
-        case PSB::PSBObjType::ResourceN4:
-        {
-            if (key.IsEmpty())
-                return tTJSVariant();
-
-            tjs_int32 idx = 0;
-            filePtr->ReadBuffer(&idx,
-                                typeByte - static_cast<tjs_int8>(PSB::PSBObjType::ResourceN1) + 1);
-            if (idx < 0 || (size_t)idx >= chunkOffsets.size() || (size_t)idx >= chunkLengths.size())
-                return tTJSVariant();
-            const tjs_uint64 offset = (tjs_uint64)_header.offsetChunkData + chunkOffsets[idx];
-            const tjs_uint32 length = chunkLengths[idx];
-            if (offset + length > fileSize)
-                return tTJSVariant();
-            // Scripts expect the resource bytes in the tree. psb:// shares
-            // this octet rather than keeping its own copy.
-            tTJSVariant ret;
-            if (!_scanOnly)
-                ret = tTJSVariant(fileData + offset, length);
-            // The first entry for a key wins, as before.
-            _resources._resources.emplace(key, PSB::PSBMediaInfo::PSBMediaItemInfo{(tjs_uint32)offset, length, ret});
-            return ret;
-        }
-        case PSB::PSBObjType::ExtraChunkN1:
-        case PSB::PSBObjType::ExtraChunkN2:
-        case PSB::PSBObjType::ExtraChunkN3:
-        case PSB::PSBObjType::ExtraChunkN4:
-        {
-            if (key.IsEmpty())
-                return tTJSVariant();
-
-            tjs_int32 idx = 0;
-            filePtr->ReadBuffer(&idx, typeByte -
-                                          static_cast<tjs_int8>(PSB::PSBObjType::ExtraChunkN1) + 1);
-
-            if (idx < 0 || (size_t)idx >= extraChunkOffsets.size() || (size_t)idx >= extraChunkLengths.size() ||
-                _resources._resources.count(key))
-                return tTJSVariant();
-            const tjs_uint64 offset = (tjs_uint64)_header.offsetExtraChunkData + extraChunkOffsets[idx];
-            const tjs_uint32 length = extraChunkLengths[idx];
-            if (offset + length > fileSize)
-                return tTJSVariant();
-            // The tree has no value for extra chunks. psb:// keeps this copy
-            // while the owner is alive, so opens need not read the file.
-            tTJSVariant data;
-            if (!_scanOnly)
-                data = tTJSVariant(fileData + offset, length);
-            _resources._resources.emplace(key, PSB::PSBMediaInfo::PSBMediaItemInfo{(tjs_uint32)offset, length, data});
-            return tTJSVariant();
-        }
-        case PSB::PSBObjType::List:
-        {
-            std::vector<tjs_uint32> _objsOffset;
-            tjs_uint32 _tmpOffset = this->readListInfo(&_objsOffset);
-
-            if (_scanOnly)
-            {
-                for (auto _offset : _objsOffset)
-                    readAllObjs(ttstr(), _tmpOffset + _offset);
-                return tTJSVariant();
-            }
-            iTJSDispatch2* array = TJSCreateArrayObject();
-            array->AddRef();
-            _containers.push_back(array);
-            for (tjs_int i = 0; i < (tjs_int)_objsOffset.size(); i++)
-            {
-                tTJSVariant obj = readAllObjs(ttstr(), _tmpOffset + _objsOffset[i]);
-                array->PropSetByNum(TJS_MEMBERENSURE, i, &obj, array);
-            }
-            tTJSVariant result(array, array);
-            array->Release();
-            return result;
-        }
-        case PSB::PSBObjType::Objects:
-        {
-            std::vector<tjs_uint32> _objsOffset, _objsNamesIdx;
-            tjs_uint32 _tmpOffset = 0;
-            if (_header.version == 1)
-            {
-                _tmpOffset = this->readListInfo(&_objsOffset);
-                this->refreshListInfo(&_objsOffset, &_objsNamesIdx);
-            }
-            else
-            {
-                this->readListInfo(&_objsNamesIdx);
-                _tmpOffset = this->readListInfo(&_objsOffset);
-            }
-
-            if (_scanOnly)
-            {
-                for (tjs_int i = 0; i < _objsNamesIdx.size(); i++)
-                    readAllObjs(namesCache.at(_objsNamesIdx.at(i)), _tmpOffset + _objsOffset.at(i));
-                return tTJSVariant();
-            }
-            iTJSDispatch2* dsp = TJSCreateDictionaryObject();
-            dsp->AddRef();
-            _containers.push_back(dsp);
-            for (tjs_int i = 0; i < _objsNamesIdx.size(); i++)
-            {
-                const ttstr& keyName = namesCache.at(_objsNamesIdx.at(i));
-                tTJSVariant obj = readAllObjs(keyName, _tmpOffset + _objsOffset.at(i));
-                // The shared name string carries its hash, and every
-                // dictionary with this key references it instead of a copy.
-                tTJSVariantString* name = keyName.AsVariantStringNoAddRef();
-                if (!name || TJS_FAILED(dsp->PropSetByVS(TJS_MEMBERENSURE, name, &obj, dsp)))
-                    dsp->PropSet(TJS_MEMBERENSURE, keyName.c_str(), nullptr, &obj, dsp);
-            }
-            tTJSVariant result(dsp, dsp);
-            dsp->Release();
-            return result;
-        }
-        default:
-            TVPConsoleLog("unknown psbObjType");
-            return tTJSVariant();
-    }
 }
 
 //---------------------------------------------------------------------------
