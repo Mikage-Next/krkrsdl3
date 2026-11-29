@@ -274,6 +274,9 @@ namespace emoteplayer
         bool getControlVariable(const std::string& name, float& value) const;
         // The same lookup for a name already stripped of its NUL (emoteVar::controlKey).
         bool getControlVariableByKey(const std::string& key, float& value) const;
+        // Mikage (GPL-3.0-or-later): every evaluated control value (timelines,
+        // tweens, blinks, physics), for EmotePlayer's unchanged-frame check.
+        const std::map<std::string, float>& controlValues() const { return controlVariables; }
         EmotePhysics physics;
         bool samplingPhysics = false;
         // setColor(): RGB multiply (1 is neutral) and alpha for the whole player.

@@ -922,6 +922,7 @@ tTJSVariant EmotePlayer::serialize()
 }
 void EmotePlayer::unserialize(tTJSVariant data)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     auto dict = data.AsObjectNoAddRef();
     if (!dict)
     {
@@ -969,6 +970,7 @@ void EmotePlayer::unserialize(tTJSVariant data)
 }
 void EmotePlayer::play(tTJSString name, int flag)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     _isStop = false;
     const Uint64 started = SDL_GetTicksNS();
     if (emtEngine._mainfile != nullptr && !isMotion) // motionKey的启动模式
@@ -1115,6 +1117,7 @@ template<class Rule> void commonRule(const tTJSVariant& value, Rule& rule)
 
 void EmotePlayer::initPhysics(tTJSVariant metadata)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     if (!emtEngine._mainfile || !emtEngine._mainfile->_metadata) return;
     auto* defaults = emtEngine._mainfile->_metadata;
     if (metadata.Type() != tvtObject)
@@ -1179,6 +1182,7 @@ void EmotePlayer::initPhysics(tTJSVariant metadata)
 
 void EmotePlayer::clear(iTJSDispatch2* layer, tjs_uint32 neutralColor)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     auto* self = ncbInstanceAdaptor<SeparateLayerAdaptor>::GetNativeInstance(layer);
     tTJSNI_BaseLayer* ths = NULL;
     if (self != nullptr)
@@ -1335,6 +1339,75 @@ void EmotePlayer::prepareFrame()
     krkrsdl3::TVPRecordEmotePrepare(SDL_GetTicksNS() - profileStarted);
 }
 
+// Mikage (GPL-3.0-or-later): unchanged-frame check for draw(). The inputs are
+// everything prepareFrame() and the draw read: the motion tick, every
+// evaluated control value (timelines including difference ones, tweens,
+// blinks and physics all end up there), placement, colour, mirror, area and
+// matrices, the files in use, plus _contentVersion for script calls whose
+// effect is elsewhere. Exact float compares: anything that still moves,
+// however little, is drawn.
+void EmotePlayer::captureDrawInputs(DrawInputs& out, const void* layer, const void* renderer) const
+{
+    out.contentVersion = _contentVersion;
+    out.layer = layer;
+    out.renderer = renderer;
+    out.mainFile = emtEngine._mainfile;
+    out.mainMotion = emtEngine._mainmotion;
+    out.attachCount = emtEngine._attach.size();
+    out.tick = emtEngine._mainfile && emtEngine._mainfile->_metadata &&
+                       emtEngine._mainfile->_metadata->_varList.empty()
+                   ? float(clockPassed)
+                   : 0.0f;
+    out.mirror = emtEngine._mainfile && emtEngine._mainfile->isMirror;
+    const float transform[9] = {currCoordx, currCoordy, currCoordz, currCamX, currCamY,
+                                currAngle,  currZx,     currZy,     isSelfClear ? 1.0f : 0.0f};
+    std::copy(std::begin(transform), std::end(transform), out.transform);
+    std::copy(std::begin(emtEngine.playerColor), std::end(emtEngine.playerColor), out.color);
+    out.limit = _limitArea;
+    out.targetTrans = _targetTrans;
+    out.affineTrans = _affineTrans;
+    out.width = _width;
+    out.height = _height;
+    const auto& values = emtEngine.controlValues();
+    out.variables.assign(values.begin(), values.end());
+}
+bool EmotePlayer::drawInputsUnchanged(const void* layer, const void* renderer) const
+{
+    const DrawInputs& d = _drawnInputs;
+    if (!_drawnInputsValid || d.contentVersion != _contentVersion || d.layer != layer ||
+        d.renderer != renderer || d.mainFile != emtEngine._mainfile ||
+        d.mainMotion != emtEngine._mainmotion || d.attachCount != emtEngine._attach.size() ||
+        d.width != _width || d.height != _height || d.targetTrans != _targetTrans ||
+        d.affineTrans != _affineTrans)
+        return false;
+    const float tick = emtEngine._mainfile && emtEngine._mainfile->_metadata &&
+                               emtEngine._mainfile->_metadata->_varList.empty()
+                           ? float(clockPassed)
+                           : 0.0f;
+    const float transform[9] = {currCoordx, currCoordy, currCoordz, currCamX, currCamY,
+                                currAngle,  currZx,     currZy,     isSelfClear ? 1.0f : 0.0f};
+    if (d.tick != tick || d.mirror != (emtEngine._mainfile && emtEngine._mainfile->isMirror) ||
+        !std::equal(std::begin(transform), std::end(transform), d.transform) ||
+        !std::equal(std::begin(emtEngine.playerColor), std::end(emtEngine.playerColor), d.color))
+        return false;
+    const emotelimit& l = _limitArea;
+    if (l.originX != d.limit.originX || l.originY != d.limit.originY || l.width != d.limit.width ||
+        l.height != d.limit.height || l.zMax != d.limit.zMax || l.viewW != d.limit.viewW ||
+        l.viewH != d.limit.viewH)
+        return false;
+    const auto& values = emtEngine.controlValues();
+    if (values.size() != d.variables.size())
+        return false;
+    auto drawn = d.variables.begin();
+    for (const auto& value : values)
+    {
+        if (value.second != drawn->second || value.first != drawn->first)
+            return false;
+        ++drawn;
+    }
+    return true;
+}
+
 void EmotePlayer::draw(iTJSDispatch2* objthis)
 {
     withD3DAdaptor = withoutAdaptor = false;
@@ -1408,6 +1481,26 @@ void EmotePlayer::draw(iTJSDispatch2* objthis)
                 return;
         }
         if (!target) return;
+        // Mikage (GPL-3.0-or-later): a self-clearing player that draws straight
+        // into its layer leaves exactly its frame there. When nothing that
+        // feeds the frame changed and the layer's texture is the one written
+        // then, unchanged since (any CPU or GPU write bumps its version), the
+        // layer already shows this frame: skip prepareFrame, the draw and
+        // Update(). Canvas, D3DAdaptor and non-Metal paths always draw.
+        const bool direct = !withD3DAdaptor && isSelfClear &&
+                            tjs_int(ths->GetWidth()) == _width && tjs_int(ths->GetHeight()) == _height;
+        if (direct && drawInputsUnchanged(ths, renderer))
+        {
+            uint64_t identity = 0, version = 0;
+            iTVPTexture2D* texture = ths->GetMainImage() ? ths->GetMainImage()->GetTexture() : nullptr;
+            if (texture && texture->GetContentKey(identity, version) &&
+                identity == _drawnInputs.textureIdentity && version == _drawnInputs.textureVersion)
+            {
+                krkrsdl3::TVPRecordEmoteUnchangedDrawSkipped();
+                return;
+            }
+        }
+        _drawnInputsValid = false;
         krkrsdl3::TVPRecordEmotePlayerDraw(
             reinterpret_cast<uintptr_t>(this), reinterpret_cast<uintptr_t>(target));
         prepareFrame();
@@ -1428,20 +1521,27 @@ void EmotePlayer::draw(iTJSDispatch2* objthis)
         // can render into the layer's own texture and skip the copy. A player
         // that does not clear accumulates on its canvas between frames and
         // keeps it. The canvas stays allocated for frames the layer declines.
-        if (isSelfClear && tjs_int(ths->GetWidth()) == _width && tjs_int(ths->GetHeight()) == _height)
+        if (direct)
         {
             krkrsdl3::point_trace::WriterScope write("emote.drawIntoLayer");
-            const bool direct = ths->RenderMainImageOnGPU(renderer, _width, _height, [&](void* layerTarget) {
+            const bool drewDirect = ths->RenderMainImageOnGPU(renderer, _width, _height, [&](void* layerTarget) {
                 renderer->SetTarget(layerTarget);
                 renderer->ClearTarget(true);
                 drawFrame(layerTarget);
                 return true;
             });
-            if (direct)
+            if (drewDirect)
             {
                 krkrsdl3::TVPRecordEmoteLayerDirectDraw();
                 ths->Update();
                 ths->SetMainImageTransparencyHint(emoteTransparencyHint({{_drawnFrame, _drawnFrame->serial}}));
+                // Mikage (GPL-3.0-or-later): remember what this frame was made from.
+                iTVPTexture2D* texture = ths->GetMainImage() ? ths->GetMainImage()->GetTexture() : nullptr;
+                if (texture && texture->GetContentKey(_drawnInputs.textureIdentity, _drawnInputs.textureVersion))
+                {
+                    captureDrawInputs(_drawnInputs, ths, renderer);
+                    _drawnInputsValid = true;
+                }
                 return;
             }
         }
@@ -1487,10 +1587,12 @@ void EmotePlayer::drawToTarget(krkrsdl3::iTVPRenderBackend* renderer,
 }
 void EmotePlayer::assign(iTJSDispatch2* anotherAdaptor)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     TVPConsoleLog("EmotePlayer::assign TODO");
 }
 void EmotePlayer::setCoord(tjs_real x, tjs_real y, tjs_real time, tjs_real easing)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     coordX.set(currCoordx, x, emtEngine.controlTick, time, easing);
     coordY.set(currCoordy, y, emtEngine.controlTick, time, easing);
     if (time <= 0) { currCoordx = x; currCoordy = y; }
@@ -1498,6 +1600,7 @@ void EmotePlayer::setCoord(tjs_real x, tjs_real y, tjs_real time, tjs_real easin
 }
 void EmotePlayer::setScale(tjs_real value, tjs_real time, tjs_real easing)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     scale.set(currZx, value, emtEngine.controlTick, time, easing);
     scaleY.set(currZy, value, emtEngine.controlTick, time, easing);
     if (time <= 0) currZx = currZy = value;
@@ -1505,6 +1608,7 @@ void EmotePlayer::setScale(tjs_real value, tjs_real time, tjs_real easing)
 }
 void EmotePlayer::setRotate(tjs_real rotate, tjs_real time, tjs_real easing)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     // Script API angles are radians; the shared mesh transform uses degrees.
     rotate = glm::degrees(rotate);
     rotation.set(currAngle, rotate, emtEngine.controlTick, time, easing);
@@ -1513,6 +1617,7 @@ void EmotePlayer::setRotate(tjs_real rotate, tjs_real time, tjs_real easing)
 }
 void EmotePlayer::setColor(tjs_uint32 color, tjs_real time, tjs_real easing)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     // 0xAARRGGBB. RGB multiply with 0x80 as neutral (games reset a character
     // with 0xFF808080, higher values brighten); alpha 0xFF is opaque.
     const double target[4] = {((color >> 16) & 0xFF) / 128.0, ((color >> 8) & 0xFF) / 128.0,
@@ -1529,6 +1634,7 @@ void EmotePlayer::updateColor()
 }
 void EmotePlayer::setVariable(tTJSString name, tjs_real value, tjs_real time, tjs_real easing)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     if (emtEngine._mainfile != nullptr)
     {
         std::string tmpName = name.AsStdString();
@@ -1548,6 +1654,7 @@ tjs_real EmotePlayer::getVariable(tTJSString name)
 }
 void EmotePlayer::setOuterForce(tTJSString name, tjs_real ofx, tjs_real ofy, tjs_real time, tjs_real easing)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     const auto key = name.AsStdString();
     const int index = key == "bust" ? 0 : key == "hair" ? 1 : key == "parts" ? 2 : -1;
     if (index < 0 || !std::isfinite(ofx) || !std::isfinite(ofy)) return;
@@ -1557,6 +1664,7 @@ void EmotePlayer::setOuterForce(tTJSString name, tjs_real ofx, tjs_real ofy, tjs
 void EmotePlayer::setDrawAffineTranslateMatrix(
     tjs_real a, tjs_real b, tjs_real c, tjs_real d, tjs_int tx, tjs_int ty)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     if (emtEngine._mainfile != nullptr)
     {
         _affineTrans = glm::mat4(a, -c, 0.0f, 0.0f, -b, d, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, tx,
@@ -1566,16 +1674,19 @@ void EmotePlayer::setDrawAffineTranslateMatrix(
 }
 void EmotePlayer::setCameraOffset(tjs_int w, tjs_int h)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     currCamX = w;
     currCamY = h;
 }
 void EmotePlayer::startWind(
     tjs_real start, tjs_real goal, tjs_real speed, tjs_real powMin, tjs_real powMax)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     emtEngine.physics.startWind(start, goal, speed, powMin, powMax);
 }
 void EmotePlayer::stopWind()
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     emtEngine.physics.stopWind();
 }
 tjs_error EmotePlayer::cb_contains(
@@ -1596,6 +1707,7 @@ tjs_error EmotePlayer::cb_hitTest(
 }
 void EmotePlayer::skip()
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     const double tick = emtEngine.controlTick;
     coordX.duration = coordY.duration = rotation.duration = scale.duration = scaleY.duration = 0;
     currCoordx = coordX.value(tick); currCoordy = coordY.value(tick);
@@ -1608,6 +1720,7 @@ void EmotePlayer::skip()
 }
 void EmotePlayer::skipToSync()
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     // The current motion's sync point, found in the order progress() uses to
     // end a motion. The file's sync time is the largest of all its motions.
     const auto* motion = emtEngine._mainmotion;
@@ -1621,6 +1734,7 @@ void EmotePlayer::skipToSync()
 }
 void EmotePlayer::pass()
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     // pass() releases a player held at a sync point (the motion player's
     // releaseSyncWait). This runtime has no such hold: motions run to their
     // last keyframe (selfSyncTime) and stop there, so there is nothing to
@@ -1628,12 +1742,14 @@ void EmotePlayer::pass()
 }
 void EmotePlayer::stop()
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     _isStop = true;
     _playing = false;
     _allplaying = false;
 }
 void EmotePlayer::playTimeline(tTJSString name, tjs_int flags)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     if (emtEngine._mainfile != nullptr)
     {
         emtEngine.startTimeline(emtEngine.controlTick, name.AsStdString(), flags);
@@ -1641,6 +1757,7 @@ void EmotePlayer::playTimeline(tTJSString name, tjs_int flags)
 }
 void EmotePlayer::stopTimeline(tTJSString name)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     if (emtEngine._mainfile != nullptr)
     {
         emtEngine.stopTimeline(name.AsStdString(), true); // 管你有没有，设了再说
@@ -1733,10 +1850,12 @@ void EmotePlayer::setTimelineBlendRatio(tTJSString name,
                                         tjs_real easing,
                                         bool stopWhenBlendDone)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     emtEngine.blendTimeline(name.AsStdString(), ratio, time, easing, stopWhenBlendDone);
 }
 void EmotePlayer::fadeInTimeline(tTJSString name, tjs_real time, tjs_real easing)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     if (!getTimelinePlaying(name))
     {
         playTimeline(name);
@@ -1746,6 +1865,7 @@ void EmotePlayer::fadeInTimeline(tTJSString name, tjs_real time, tjs_real easing
 }
 void EmotePlayer::fadeOutTimeline(tTJSString name, tjs_real time, tjs_real easing)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     setTimelineBlendRatio(name, 0, time, easing, true);
 }
 tTJSVariant EmotePlayer::getPlayingTimelineInfoList()
@@ -1826,6 +1946,7 @@ tTJSVariant EmotePlayer::getLayerMotion(tTJSString name)
 }
 void EmotePlayer::setFlip(bool isFlip)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     if (isFlip)
     {
         currZy = -currZy;
@@ -1834,10 +1955,12 @@ void EmotePlayer::setFlip(bool isFlip)
 }
 void EmotePlayer::setSlant(tjs_real x, tjs_real y)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     // unknow
 }
 void EmotePlayer::setZoom(tjs_real x, tjs_real y)
 {
+    markContentChanged(); // Mikage (GPL-3.0-or-later): see draw()
     currZx = x;
     currZy = y;
     scale.set(x, x, emtEngine.controlTick);

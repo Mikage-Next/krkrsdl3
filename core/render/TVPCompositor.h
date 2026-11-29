@@ -484,6 +484,7 @@ struct TVPRuntimeProfileStats {
     // Emote frames that reached their layer without a canvas copy: rendered in
     // place, or a D3D-adaptor capture that exchanged textures.
     uint64_t emoteLayerDirectDraws = 0;
+    uint64_t emoteUnchangedDrawsSkipped = 0; // Mikage (GPL-3.0-or-later)
 
     // Persistent transient-upload arena statistics.
     uint64_t metalRingBytes = 0;
@@ -525,6 +526,8 @@ void TVPRecordEmoteMaskDraw();
 void TVPRecordEmoteLayerGPUCopy(uint64_t bytes);
 void TVPRecordEmoteLayerCPUReadback(uint64_t bytes, uint64_t nanoseconds);
 void TVPRecordEmoteLayerDirectDraw();
+// Mikage (GPL-3.0-or-later): a draw() skipped because its frame was unchanged.
+void TVPRecordEmoteUnchangedDrawSkipped();
 void TVPEndRuntimeStep();
 
 void TVPCommitEmotePrepareDetail(uint64_t transformTimeNS,
