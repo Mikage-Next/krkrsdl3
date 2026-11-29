@@ -10,6 +10,7 @@ This is Mikage's fork of [krkrsdl3](https://github.com/krkrsdl3/krkrsdl3), used 
 Files written for Mikage:
 
 - `core/media/image/ImagePrefetchPolicy.h`
+- `core/media/movie/TVPSkippedVideoOverlay.h`
 - `core/render/AsyncLayerReadback.h`
 - `core/render/CPUConsumerTrace.h`
 - `core/render/CPUFrameDiagnostics.h`
