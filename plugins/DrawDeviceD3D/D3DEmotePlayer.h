@@ -98,6 +98,8 @@ public:
     void DrawToTarget(void* target, void* maskTarget);
     void* GetTarget() { return Layer ? Layer->GetEmoteTarget() : nullptr; }
     bool IsActive() { return ShowFlag; }
+    // Mikage (GPL-3.0-or-later): called by ~D3DLayer.
+    void DetachLayer() { Layer = nullptr; }
 };
 
 } // namespace drawdevice

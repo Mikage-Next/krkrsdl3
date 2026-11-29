@@ -243,6 +243,11 @@ public:
     std::vector<class D3DPicture*> Pictures;
     void* EmoteTarget = nullptr;
     void* EmoteMaskTarget = nullptr;
+    // Mikage (GPL-3.0-or-later): the E-mote players bound to this layer. The
+    // layer detaches them when it goes first; the last one to go frees the
+    // targets, or its final frame would stay composited on the layer.
+    std::vector<class D3DEmotePlayer*> EmotePlayers;
+    void ReleaseEmoteTargets();
 
     D3DLayer(iTJSDispatch2* d3dDeviceObj, iTJSDispatch2* scriptObject);
     ~D3DLayer();

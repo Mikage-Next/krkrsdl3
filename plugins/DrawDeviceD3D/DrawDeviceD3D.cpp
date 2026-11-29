@@ -1096,6 +1096,17 @@ D3DLayer::~D3DLayer()
             p->Layer = nullptr;
     }
     Pictures.clear();
+    // Mikage (GPL-3.0-or-later): players held by script may outlive the layer.
+    for (auto* player : EmotePlayers)
+        player->DetachLayer();
+    EmotePlayers.clear();
+    ReleaseEmoteTargets();
+}
+
+// Mikage (GPL-3.0-or-later): frees the E-mote targets; progress() makes them
+// again on the next frame a player draws.
+void D3DLayer::ReleaseEmoteTargets()
+{
     if (Device && Device->GetBackend())
     {
         if (EmoteTarget)
