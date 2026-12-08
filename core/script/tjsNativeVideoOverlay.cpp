@@ -562,7 +562,11 @@ void tTJSNI_VideoOverlay::Play()
     // start playing
     if (VideoOverlay)
     {
-        if (TVPIsSkippedMovie(CachedPlayingFile))
+        // Mikage (GPL-3.0-or-later): the stand-in installed by Open() also
+        // counts. The skip list can change between Open() and Play(); the
+        // stand-in's own Play() reports no status, so a script waiting on
+        // onStatusChanged would wait forever.
+        if (TVPIsSkippedVideoOverlay(VideoOverlay) || TVPIsSkippedMovie(CachedPlayingFile))
         {
             TVPAddImportantLog(ttstr(TJS_N("(info) Video overlay skipped: ")) + CachedPlayingFile);
             ClearWndProcMessages();
