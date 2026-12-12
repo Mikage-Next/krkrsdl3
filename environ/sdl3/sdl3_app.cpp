@@ -10,6 +10,7 @@
 #include <SDL3/SDL_log.h>
 #include <SDL3/SDL_timer.h>
 
+#include <algorithm>
 #include <map>
 #include <vector>
 #ifdef _KRKRSDL3_EMSCRIPTEN
@@ -55,9 +56,13 @@ static SDL_GLContext tvp_glContext = NULL;
 static void* tvp_hostWindowScene = NULL;
 static bool tvp_hostMenuGestureEnabled = true;
 static int tvp_noWindowFrames = 0;
+// Mikage (GPL-3.0-or-later): TVPDrawSceneOnce's frame clock, reset per session.
+static tjs_uint64 tvp_drawSceneLastTick = 0;
+static bool tvp_drawSceneLastTickValid = false;
 static std::string tvp_activeRendererName;
 
 extern void TVPResetAudioSessionState();
+extern void TVPPrewarmAudioDevice();
 
 extern "C" void MikageKRKRSetWindowScene(void* scene)
 {
@@ -291,6 +296,8 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
         SDL_Log("Fail to initialize SDL.");
         return SDL_APP_FAILURE;
     }
+    // Mikage (GPL-3.0-or-later): open the audio device while the game boots.
+    TVPPrewarmAudioDevice();
 
     // 窗口（按所选后端决定标志位；创建失败时回退软渲染）
     if (!TVPCreateWindowForBackend(TVPSettings.renderer))
@@ -330,8 +337,8 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
     // 隐藏命令行（离屏跑要留着 stdout 给测试宿主收日志）
 #ifndef _DEBUG
 #ifdef _KRKRSDL3_WINDOWS
-    if (!krkrsdl3::TVPAutoTestOffscreen())
-        ShowWindow(GetConsoleWindow(), SW_HIDE);
+    //if (!krkrsdl3::TVPAutoTestOffscreen())
+    //    ShowWindow(GetConsoleWindow(), SW_HIDE);
 #endif
 #endif
     if (!krkrsdl3::TVPAutoTestOffscreen())
@@ -371,6 +378,13 @@ static std::map<SDL_FingerID, Finger> fingers;
 static float rightClickX, rightClickY;
 static Uint64 rightClickStartTime;
 static const Uint32 RIGHT_CLICK_CONFIRM_DELAY = 150;
+// Two fingers held and moved vertically act as a mouse wheel (from upstream
+// be6db96): one notch per SCROLL_STEP_PIXELS points of the fingers' mean.
+static const float SCROLL_STEP_PIXELS = 40.0f;
+static float twoFingerAnchorY = 0.0f;
+static float scrollAccumPx = 0.0f;
+static bool twoFingerScrolled = false;
+void sendMouseScroll(int dx, int dy, float pX, float pY);
 void sendMouseEvent(int button, int eventType, float pX, float pY, bool click = true);
 void sendMouseMotion(float pX, float pY);
 void normalizedTouchToDrawable(float pX, float pY, int& pixelX, int& pixelY)
@@ -416,8 +430,14 @@ void handleFingerDown(const SDL_TouchFingerEvent& e)
     }
     else if (fingers.size() == 2)
     {
-        // 双击->右键
+        // 双击->右键；双指上下拖动->滚轮
         _state = STATE_MULTI_FINGER;
+        float sumY = 0.0f;
+        for (auto& kv : fingers)
+            sumY += kv.second.y;
+        twoFingerAnchorY = sumY / fingers.size();
+        scrollAccumPx = 0.0f;
+        twoFingerScrolled = false;
     }
     else if (tvp_hostMenuGestureEnabled)
     {
@@ -465,13 +485,16 @@ void handleFingerUp(const SDL_TouchFingerEvent& e)
                 sendMouseEvent(SDL_BUTTON_LEFT, SDL_EVENT_MOUSE_BUTTON_UP, f.x, f.y, false);
             }
         }
-        else if (_state == STATE_MULTI_FINGER)
+        else if (_state == STATE_MULTI_FINGER && !twoFingerScrolled)
         {
+            // A two-finger scroll is not also a right click.
             if (!f.moved)
                 sendMouseEvent(SDL_BUTTON_RIGHT, SDL_EVENT_MOUSE_BUTTON_DOWN, f.x, f.y);
             sendMouseEvent(SDL_BUTTON_RIGHT, SDL_EVENT_MOUSE_BUTTON_UP, f.x, f.y);
         }
         _state = STATE_IDLE;
+        scrollAccumPx = 0.0f;
+        twoFingerScrolled = false;
     }
 
     fingers.erase(it);
@@ -503,6 +526,39 @@ void handleFingerMotion(const SDL_TouchFingerEvent& e)
     // 检查是否移动（以点为单位，与屏幕尺寸无关）
     int windowWidth = 1, windowHeight = 1;
     SDL_GetWindowSize(tvp_window, &windowWidth, &windowHeight);
+    if (_state == STATE_MULTI_FINGER && fingers.size() == 2)
+    {
+        // 双指按住并移动 -> 滚轮. At most one notch per motion event; the
+        // rest stays in the accumulator so a fast flick does not burst.
+        f.x = e.x;
+        f.y = e.y;
+        float avgX = 0.0f, avgY = 0.0f;
+        for (auto& kv : fingers)
+        {
+            avgX += kv.second.x;
+            avgY += kv.second.y;
+        }
+        avgX /= fingers.size();
+        avgY /= fingers.size();
+        scrollAccumPx += (avgY - twoFingerAnchorY) * windowHeight;
+        twoFingerAnchorY = avgY;
+        if (scrollAccumPx >= SCROLL_STEP_PIXELS)
+        {
+            // Fingers moving down pull the content down: wheel up.
+            sendMouseMotion(avgX, avgY);
+            sendMouseScroll(0, 1, avgX, avgY);
+            scrollAccumPx -= SCROLL_STEP_PIXELS;
+            twoFingerScrolled = true;
+        }
+        else if (scrollAccumPx <= -SCROLL_STEP_PIXELS)
+        {
+            sendMouseMotion(avgX, avgY);
+            sendMouseScroll(0, -1, avgX, avgY);
+            scrollAccumPx += SCROLL_STEP_PIXELS;
+            twoFingerScrolled = true;
+        }
+        scrollAccumPx = std::clamp(scrollAccumPx, -SCROLL_STEP_PIXELS, SCROLL_STEP_PIXELS);
+    }
     float dx = (e.x - f.startX) * windowWidth;
     float dy = (e.y - f.startY) * windowHeight;
 
@@ -569,6 +625,22 @@ void sendMouseMotion(float pX, float pY)
     normalizedTouchToDrawable(pX, pY, pixelX, pixelY);
     krkrsdl3::KRKR_Trig_MouseMove(pixelX,pixelY);
 }
+// dx / dy are wheel notches (as SDL's wheel.x / wheel.y); pX / pY the
+// normalized pointer position.
+void sendMouseScroll(int dx, int dy, float pX, float pY)
+{
+    int pixelX = 0, pixelY = 0;
+    normalizedTouchToDrawable(pX, pY, pixelX, pixelY);
+    krkrsdl3::KRKR_Trig_MouseScroll(dx, dy, pixelX, pixelY);
+}
+#endif
+
+#if defined(_KRKRSDL3_ANDROID)
+// 真实鼠标 / 虚拟鼠标的拖拽状态：左键按下后移动超过 4px，
+// 抬起时就只发 MouseUp，不再合成一次 Click（滑块拖完不会顺手翻页）。
+static bool g_mouseLeftDragging = false;
+static float g_mouseDownX = 0.0f;
+static float g_mouseDownY = 0.0f;
 #endif
 
 SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event)
@@ -614,10 +686,23 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event)
             krkrsdl3::KRKR_Trig_TextInput(data);
             break;
         }
-#if defined(_KRKRSDL3_WINDOWS) || defined(_KRKRSDL3_LINUX) || defined(_KRKRSDL3_EMSCRIPTEN)  || defined(_KRKRSDL3_MACOS)
+#if defined(_KRKRSDL3_WINDOWS) || defined(_KRKRSDL3_LINUX) || defined(_KRKRSDL3_EMSCRIPTEN)  || defined(_KRKRSDL3_MACOS) || defined(_KRKRSDL3_ANDROID)
         // 鼠标事件
+        // Android 上启用这一支是为了接住 NimbusVN 虚拟输入层注入的真实鼠标事件；
+        // SDL 由触摸合成的鼠标事件（which == SDL_TOUCH_MOUSEID）必须过滤掉，
+        // 否则一次点按会同时走 FINGER 和 MOUSE 两条路，变成两下。
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
         {
+            if (event->button.which == SDL_TOUCH_MOUSEID)
+                break;
+#if defined(_KRKRSDL3_ANDROID)
+            if (event->button.button == SDL_BUTTON_LEFT)
+            {
+                g_mouseLeftDragging = false;
+                g_mouseDownX = event->button.x;
+                g_mouseDownY = event->button.y;
+            }
+#endif
             tTVPMouseButton tmp = mbX1;
             switch (event->button.button)
             {
@@ -642,6 +727,16 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event)
         }
         case SDL_EVENT_MOUSE_BUTTON_UP:
         {
+            if (event->button.which == SDL_TOUCH_MOUSEID)
+                break;
+            bool generateClick = true;
+#if defined(_KRKRSDL3_ANDROID)
+            if (event->button.button == SDL_BUTTON_LEFT)
+            {
+                generateClick = !g_mouseLeftDragging;
+                g_mouseLeftDragging = false;
+            }
+#endif
             tTVPMouseButton tmp = mbX1;
             switch (event->button.button)
             {
@@ -660,17 +755,31 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event)
 
             if (tmp != mbX1)
             {
-                krkrsdl3::KRKR_Trig_MouseUp(tmp, event->button.x, event->button.y);
+                krkrsdl3::KRKR_Trig_MouseUp(tmp, event->button.x, event->button.y,
+                                            generateClick);
             }
             break;
         }
         case SDL_EVENT_MOUSE_MOTION:
         {
+            if (event->motion.which == SDL_TOUCH_MOUSEID)
+                break;
+#if defined(_KRKRSDL3_ANDROID)
+            if ((event->motion.state & SDL_BUTTON_LMASK) != 0)
+            {
+                const float dx = event->motion.x - g_mouseDownX;
+                const float dy = event->motion.y - g_mouseDownY;
+                if (dx * dx + dy * dy > 16.0f)
+                    g_mouseLeftDragging = true;
+            }
+#endif
             krkrsdl3::KRKR_Trig_MouseMove(event->motion.x, event->motion.y);
             break;
         }
         case SDL_EVENT_MOUSE_WHEEL:
         {
+            if (event->wheel.which == SDL_TOUCH_MOUSEID)
+                break;
             krkrsdl3::KRKR_Trig_MouseScroll(event->wheel.x, event->wheel.y, event->wheel.x,
                                                 event->wheel.y);
             break;
@@ -747,6 +856,9 @@ void SDL_AppQuit(void* appstate, SDL_AppResult result)
         delete Application;
         Application = NULL;
     }
+    // Mikage (GPL-3.0-or-later): after the exit stages, so their errors are
+    // still logged; the next game starts without file logging.
+    TVPResetLogToFileForSession();
     TVPResetAudioSessionState();
     // 后端先于上下文销毁（GL 后端析构需要上下文仍有效）
     iTVPTexture2D::RecycleProcess();
@@ -777,6 +889,7 @@ void SDL_AppQuit(void* appstate, SDL_AppResult result)
     tvp_hostWindowScene = NULL;
     tvp_hostMenuGestureEnabled = true;
     tvp_noWindowFrames = 0;
+    tvp_drawSceneLastTickValid = false;
     tvp_activeRendererName.clear();
 #if defined(_KRKRSDL3_ANDROID) || defined(_KRKRSDL3_EMSCRIPTEN) || defined(_KRKRSDL3_IOS)
     fingers.clear();
@@ -821,9 +934,23 @@ void TVPSetWindowSize(int w, int h)
 
 int TVPDrawSceneOnce(int interval)
 {
-    static tjs_uint64 lastTick = TVPGetRoughTickCount();
     tjs_uint64 curTick = TVPGetRoughTickCount();
-    int remain = interval - (curTick - lastTick);
+    // Mikage (GPL-3.0-or-later): SDL_Quit() restarts SDL_GetTicks() at 0, so a
+    // later session (or any clock step back) sees curTick < lastTick. The
+    // unsigned difference would wrap and hold a modal window's loop for as
+    // long as the previous session ran; draw a frame now instead.
+    if (!tvp_drawSceneLastTickValid)
+    {
+        // First call of a session: wait one interval, as before.
+        tvp_drawSceneLastTick = curTick;
+        tvp_drawSceneLastTickValid = true;
+    }
+    else if (curTick < tvp_drawSceneLastTick)
+    {
+        tvp_drawSceneLastTick = curTick;
+        interval = 0;
+    }
+    int remain = interval - (int)(curTick - tvp_drawSceneLastTick);
     if (remain <= 0)
     {
         SDL_AppIterate(NULL);
@@ -832,7 +959,7 @@ int TVPDrawSceneOnce(int interval)
         {
             SDL_AppEvent(NULL, &event);
         }
-        lastTick = curTick;
+        tvp_drawSceneLastTick = curTick;
         return 0;
     }
     else

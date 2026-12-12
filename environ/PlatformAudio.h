@@ -40,3 +40,6 @@ void TVPUninitDirectSound();
 iTVPSoundBuffer* TVPCreateSoundBuffer(tTVPWaveFormat& fmt, int bufcount);
 void TVPSetAudioSuspended(bool suspended);
 void TVPResetAudioSessionState();
+// Mikage (GPL-3.0-or-later): opens the playback device early on a worker
+// thread and keeps it for the session (SDL3 builds only).
+void TVPPrewarmAudioDevice();

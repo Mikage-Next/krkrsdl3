@@ -238,6 +238,7 @@ public:
     tTJSString get_motionKey() { return _motionKey; }
     void set_motionKey(tTJSString motionKey)
     {
+        markContentChanged("motionKey"); // Mikage (GPL-3.0-or-later): see draw()
         _motionKey = motionKey;
         emtEngine._mainfile = _resourceManager->GetPlayerByName(motionKey);
     }
@@ -334,6 +335,18 @@ public:
     void setFlip(bool isFlip);
     void setSlant(tjs_real x, tjs_real y);
     void setZoom(tjs_real x, tjs_real y);
+    // Mikage (GPL-3.0-or-later): called by every script call that can change
+    // the picture in a way the draw inputs below do not show.
+    void markContentChanged(const char* source)
+    {
+        ++_contentVersion;
+        _contentSource = source;
+    }
+    enum DrawInput
+    {
+        DrawInputSame, DrawInputScript, DrawInputTarget, DrawInputFiles, DrawInputArea,
+        DrawInputTick, DrawInputPlacement, DrawInputColor, DrawInputValues, DrawInputCount
+    };
     
 protected:
     bool isMotion = false;
@@ -383,6 +396,41 @@ private:
     bool _useD3D = false;
     int _pipoVal = 0;
     tTJSVariant _tags;
+
+    // Mikage (GPL-3.0-or-later): draw() skips a frame whose inputs equal those
+    // of the last frame it drew straight into the layer, while the layer's
+    // texture has not been written since. The output of prepareFrame() and
+    // the draw depends only on these, so the layer already holds the frame.
+    struct DrawInputs
+    {
+        uint64_t contentVersion = 0;
+        const void* layer = nullptr;
+        const void* renderer = nullptr;
+        const void* mainFile = nullptr;
+        const void* mainMotion = nullptr;
+        size_t attachCount = 0;
+        uint64_t textureIdentity = 0, textureVersion = 0;
+        float tick = 0;
+        bool mirror = false;
+        float transform[9] = {};
+        float color[4] = {};
+        emotelimit limit;
+        glm::mat4 targetTrans{1.0f}, affineTrans{1.0f};
+        tjs_int width = 0, height = 0;
+        std::vector<std::pair<std::string, float>> variables;
+    };
+    uint64_t _contentVersion = 1;
+    bool _drawnInputsValid = false;
+    DrawInputs _drawnInputs;
+    void captureDrawInputs(DrawInputs& out, const void* layer, const void* renderer) const;
+    bool drawInputsUnchanged(const void* layer, const void* renderer) const;
+    int compareDrawInputs(const DrawInputs& d, const void* layer, const void* renderer,
+                          const std::string** changed, bool ignoreScript) const;
+    // Diagnostics only (see probeDraw in the .cpp).
+    const char* _contentSource = nullptr;
+    bool _probeInputsValid = false;
+    DrawInputs _probeInputs;
+    void probeDraw(int path, const void* target, const void* renderer);
 };
 
 class Player : public EmotePlayer

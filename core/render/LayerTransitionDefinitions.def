@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Written for Mikage (https://github.com/Mikage-Next/krkrsdl3); see MIKAGE-NOTICE.md.
 // Independent from LayerOperationDefinitions.def: transition plugin ABI is unchanged.
 TVP_LAYER_TRANSITION(Unsupported, 0, "unsupported")
 TVP_LAYER_TRANSITION(Mosaic, 1, "mosaic")
@@ -7,4 +9,12 @@ TVP_LAYER_TRANSITION(Turn, 4, "turn")
 TVP_LAYER_TRANSITION(RotateZoom, 5, "rotatezoom")
 TVP_LAYER_TRANSITION(RotateVanish, 6, "rotatevanish")
 TVP_LAYER_TRANSITION(RotateSwap, 7, "rotateswap")
-TVP_LAYER_TRANSITION_COUNT(8)
+TVP_LAYER_TRANSITION(ScanLine, 8, "scanline")
+TVP_LAYER_TRANSITION(RGBFade, 9, "rgbfade")
+TVP_LAYER_TRANSITION(ZoomFade, 10, "zoomfade")
+TVP_LAYER_TRANSITION(ImageWipe, 11, "imagewipe")
+TVP_LAYER_TRANSITION(BlurFade, 12, "blurfade")
+TVP_LAYER_TRANSITION(Spin, 13, "spin")
+TVP_LAYER_TRANSITION(MultiRipple, 14, "multiripple")
+TVP_LAYER_TRANSITION(Book, 15, "book")
+TVP_LAYER_TRANSITION_COUNT(16)

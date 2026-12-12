@@ -1065,8 +1065,17 @@ tTJSNativeInstance* tTJSArrayClass::CreateNativeInstance()
     return new tTJSArrayNI(); // return a native object instance.
 }
 //---------------------------------------------------------------------------
+// Mikage (GPL-3.0-or-later): lets TJSCreateLazyArrayObject build the object
+// through the normal class path with its own tTJSArrayObject subclass.
+static tTJSArrayObject* (*PendingArrayFactory)() = nullptr;
 iTJSDispatch2* tTJSArrayClass::CreateBaseTJSObject()
 {
+    if (PendingArrayFactory)
+    {
+        auto factory = PendingArrayFactory;
+        PendingArrayFactory = nullptr;
+        return factory();
+    }
     return new tTJSArrayObject();
 }
 //---------------------------------------------------------------------------
@@ -1935,6 +1944,25 @@ iTJSDispatch2* TJSCreateArrayObject(iTJSDispatch2** classout)
     tTJSArrayObject* arrayobj;
     (_arrayclass)->CreateNew(0, NULL, NULL, (iTJSDispatch2**)&arrayobj, 0, NULL, _arrayclass);
     return arrayobj;
+}
+//---------------------------------------------------------------------------
+// Mikage (GPL-3.0-or-later): same as TJSCreateArrayObject, but the base object
+// comes from factory (used by tjsLazyContainer.cpp).
+iTJSDispatch2* TJSCreateArrayObjectWithFactory(tTJSArrayObject* (*factory)())
+{
+    PendingArrayFactory = factory;
+    iTJSDispatch2* result = nullptr;
+    try
+    {
+        result = TJSCreateArrayObject();
+    }
+    catch (...)
+    {
+        PendingArrayFactory = nullptr;
+        throw;
+    }
+    PendingArrayFactory = nullptr;
+    return result;
 }
 //---------------------------------------------------------------------------
 

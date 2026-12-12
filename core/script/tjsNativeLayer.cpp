@@ -3,10 +3,10 @@
 #include <memory>
 
 #include "tjsNativeLayer.h"
+#include "TVPDebug.h"
 
 #include "TVPMsg.h"
 #include "TVPColor.h"
-#include "TVPDebug.h"
 #include "LayerTreeOwner.h"
 #include "LayerBitmap.h"
 #include "TVPGraphicsLoader.h"
@@ -41,6 +41,12 @@ std::atomic<uint64_t> TVPNextLayerLifetimeID{1};
 }
 // set true to free unused layer cache bitmap
 // (layer cache is not freed until system compact event if this is false)
+//---------------------------------------------------------------------------
+// 「取图期间不判转场死刑」计数。
+//
+// 取图不该改变转场状态机，但也不能影响正常的相位推进，所以只在
+// piledCopy 期间跳过「结束转场」这一步，其余（StartProcess/EndProcess）照旧。
+static tjs_int TVPTransAdvanceSuppressCount = 0;
 //---------------------------------------------------------------------------
 
 //---------------------------------------------------------------------------
@@ -1630,6 +1636,18 @@ tTVPBlendOperationMode tTJSNI_BaseLayer::GetOperationModeFromType() const
     }
 }
 //---------------------------------------------------------------------------
+void tTJSNI_BaseLayer::SetDisplayTypeForRender(tTVPLayerType type)
+{
+    // 绘制设备要求的目标格式（SetDesiredLayerType 的契约）：
+    // 只改变实际合成类型 DisplayType，Type（脚本可见的 layer.type）保持不变。
+    if (DisplayType != type)
+    {
+        DisplayType = type;
+        SetToCreateExposedRegion();
+        Update();
+    }
+}
+//---------------------------------------------------------------------------
 void tTJSNI_BaseLayer::SetType(tTVPLayerType type)
 {
     // set layer type to "type"
@@ -2874,7 +2892,39 @@ iTJSDispatch2* tTJSNI_BaseLayer::LoadImages(const ttstr& name, tjs_uint32 colork
     ttstr provincename;
     iTJSDispatch2* metainfo = NULL;
 
-    TVPLoadGraphic(MainImage, name, colorkey, 0, 0, glmNormal, &provincename, &metainfo);
+    auto loadMainGraphic = [&](const ttstr& n) {
+        provincename.Clear();
+        if (metainfo)
+        {
+            metainfo->Release();
+            metainfo = NULL;
+        }
+        TVPLoadGraphic(MainImage, n, colorkey, 0, 0, glmNormal, &provincename, &metainfo);
+    };
+
+    try
+    {
+        loadMainGraphic(name);
+    }
+    catch (...)
+    {
+        // KAG 存档缩略图兼容：dataN.jpg 若是纯数据包（没有图片头），
+        // 退回同名 dataN.bmp —— 旧版标准存档的缩略图就存在那个文件里。
+        bool retried = false;
+        const tjs_uint len = name.GetLen();
+        if (len > 4 && TJS_strcasecmp(name.c_str() + len - 4, TJS_N(".jpg")) == 0)
+        {
+            ttstr alt = name.SubString(0, len - 4) + TJS_N(".bmp");
+            if (TVPIsExistentStorage(alt))
+            {
+                loadMainGraphic(alt);
+                retried = true;
+            }
+        }
+        if (!retried)
+            throw;
+    }
+
     try
     {
 
@@ -4941,6 +4991,8 @@ void tTJSNI_BaseLayer::PiledCopy(tjs_int dx,
         return; // out of the clipping rect
 
     src->IncCacheEnabledCount(); // enable cache
+    // 取图期间不允许「结束转场」（见 TVPTransAdvanceSuppressCount 注释）
+    ++TVPTransAdvanceSuppressCount;
     try
     {
         iTVPBaseBitmap* bmp = src->Complete(rect);
@@ -4950,9 +5002,11 @@ void tTJSNI_BaseLayer::PiledCopy(tjs_int dx,
     }
     catch (...)
     {
+        --TVPTransAdvanceSuppressCount;
         src->DecCacheEnabledCount();
         throw;
     }
+    --TVPTransAdvanceSuppressCount;
     src->DecCacheEnabledCount(); // disable cache
 
     tTVPRect ur = rect;
@@ -6507,7 +6561,7 @@ void tTJSNI_BaseLayer::AfterCompletion()
             // notify start of processing unit
             tjs_error er;
             er = DivisibleTransHandler->EndProcess();
-            if (er != TJS_S_TRUE)
+            if (er != TJS_S_TRUE && TVPTransAdvanceSuppressCount == 0)
                 StopTransitionByHandler();
         }
         else if (GiveUpdateTransHandler)

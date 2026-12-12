@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Written for Mikage (https://github.com/Mikage-Next/krkrsdl3); see MIKAGE-NOTICE.md.
 #pragma once
 
 #include <cstdint>
@@ -73,3 +75,22 @@ inline std::shared_ptr<const TVPLayerTransitionBytes> TVPMakeTransitionBytes(
 // the complete uint16 drift lookup table. driftOffset indexes table uint16s.
 // rotate rows: frameHeight records of 26 int32: count, src1[5], src2[5],
 // region[5][3]. Lines use start,sx,sy,stepx,stepy; regions left,right,type.
+// extNagano kinds (parameters reuse the uniform fields):
+// scanline: offsetX = slide position (0..frameWidth). No buffers.
+// rgbfade: flags 0 per-channel blend, 1 copy source 1, 2 copy source 2;
+// color = opaA<<24 | opaR<<16 | opaG<<8 | opaB. No buffers.
+// blurfade: flags 0 blend by ratio, 1 copy source 1, 2 copy source 2. No buffers.
+// zoomfade: ratio = phase. rows: 2*height int32 (src1 row, src2 row per Process
+// row), then 2*width int32 (src1 column, src2 column per Process column).
+// imagewipe: offsetX = threshold, flags = dir != 0, blockSize = rule width,
+// mapWidth = first rule column kept, mapHeight = number of rule columns kept.
+// rows: height int32 edge widths, then height*mapHeight uint32 rule pixels
+// (row n, rule column mapWidth+k at index n*mapHeight+k).
+// spin: rows: 3*width int32 per Process column (source 0/1 or -1 for none, source
+// column, vertical slope in .8 fixed point). Rows map around frameHeight/2.
+// multiripple: table = frameWidth*frameHeight uint16 distances (padded to 4 bytes),
+// then driftOffset int32 wave offsets and driftOffset int32 blend values; the table
+// is immutable per handler. rows: int32 active count n (0..20), base blend, then n
+// records of 4 int32 centerX, centerY, phase, drift.
+// book: frameWidth = width, phase = fold position (1 .. width/2-1), blockSize = fold
+// shade Q computed on the CPU, flags = 0 right-to-left page, 1 left-to-right. No buffers.

@@ -20,9 +20,33 @@
 #include "PlatformFile.h"
 #include "TVPSettings.h"
 #include "WaveFormatConverter.h"
+#include <chrono>
+#include "TVPDebug.h"
 
 #define TVP_SB_BEAT_INTERVAL 60
 
+
+namespace
+{
+// Mikage (GPL-3.0-or-later): a sound start that blocks the main thread for
+// 20 ms or more logs where the time went (one line, rate limited to 1/s).
+using SoundClock = std::chrono::steady_clock;
+double SoundMS(SoundClock::time_point from, SoundClock::time_point to)
+{
+    return std::chrono::duration<double, std::milli>(to - from).count();
+}
+void LogSlowSoundStage(const char* stage, const ttstr& name, double totalMS, const char* parts)
+{
+    if (totalMS < 20.0) return;
+    static SoundClock::time_point lastByStage[2]{};
+    auto& last = lastByStage[stage[0] == 'o' ? 0 : 1];
+    const auto now = SoundClock::now();
+    if (last != SoundClock::time_point{} && now - last < std::chrono::seconds(1)) return;
+    last = now;
+    TVPConsoleLog("sound.slow stage=%s totalMS=%.3f %s name=%s", stage, totalMS, parts,
+                  name.AsStdString().c_str());
+}
+} // namespace
 //---------------------------------------------------------------------------
 // tTJSNI_SoundBuffer
 //---------------------------------------------------------------------------
@@ -1732,6 +1756,7 @@ void tTJSNI_WaveSoundBuffer::StartPlay()
     if (!Decoder)
         return;
 
+    const auto startStarted = SoundClock::now();
     // let primary buffer to start running
     TVPEnsurePrimaryBufferPlay();
 
@@ -1739,12 +1764,15 @@ void tTJSNI_WaveSoundBuffer::StartPlay()
     TVPEnsureWaveSoundBufferWorking();
 
     // play from first
+    SoundClock::time_point lockedAt, createdAt, filledAt;
 
     { // thread protected block
         tTJSCriticalSectionHolder holder(BufferCS);
         tTJSCriticalSectionHolder l2holder(L2BufferCS);
+        lockedAt = SoundClock::now();
 
         CreateSoundBuffer();
+        createdAt = SoundClock::now();
 
         // reset filter chain
         ResetFilterChain();
@@ -1756,6 +1784,7 @@ void tTJSNI_WaveSoundBuffer::StartPlay()
         FillBuffer(false, false);
         FillBuffer(false, false);
         FillBuffer(false, false);
+        filledAt = SoundClock::now();
 
         // start playing
         if (!Paused)
@@ -1774,6 +1803,12 @@ void tTJSNI_WaveSoundBuffer::StartPlay()
     ThreadCallbackEnabled = true;
     DecodeActive.store(true, std::memory_order_release);
     TVPWakeDecodeSoundBuffer();
+    const auto startDone = SoundClock::now();
+    char parts[200];
+    snprintf(parts, sizeof parts, "threadLockMS=%.3f bufferCreateMS=%.3f fillMS=%.3f playMS=%.3f",
+             SoundMS(startStarted, lockedAt), SoundMS(lockedAt, createdAt), SoundMS(createdAt, filledAt),
+             SoundMS(filledAt, startDone));
+    LogSlowSoundStage("start", SoundName, SoundMS(startStarted, startDone), parts);
 }
 //---------------------------------------------------------------------------
 void tTJSNI_WaveSoundBuffer::StopPlay()
@@ -1874,11 +1909,15 @@ void tTJSNI_WaveSoundBuffer::TimerBeatHandler()
 void tTJSNI_WaveSoundBuffer::Open(const ttstr& storagename)
 {
     // open a storage and prepare to play
+    const auto openStarted = SoundClock::now();
     TVPEnsurePrimaryBufferPlay(); // let primary buffer to start running
 
     Clear();
 
+    const auto decoderStarted = SoundClock::now();
     Decoder = TVPCreateWaveDecoder(storagename);
+    const auto decoderDone = SoundClock::now();
+    SoundName = storagename;
 
     try
     {
@@ -1901,6 +1940,7 @@ void tTJSNI_WaveSoundBuffer::Open(const ttstr& storagename)
     }
 
     // open loop information file
+    const auto sliStarted = SoundClock::now();
     ttstr sliname = storagename + TJS_N(".sli");
     if (TVPIsExistentStorage(sliname))
     {
@@ -1928,6 +1968,12 @@ void tTJSNI_WaveSoundBuffer::Open(const ttstr& storagename)
 
     // set status to stop
     SetStatus(ssStop);
+    const auto openDone = SoundClock::now();
+    char parts[160];
+    snprintf(parts, sizeof parts, "primaryMS=%.3f decoderMS=%.3f filtersMS=%.3f sliMS=%.3f",
+             SoundMS(openStarted, decoderStarted), SoundMS(decoderStarted, decoderDone),
+             SoundMS(decoderDone, sliStarted), SoundMS(sliStarted, openDone));
+    LogSlowSoundStage("open", storagename, SoundMS(openStarted, openDone), parts);
 }
 //---------------------------------------------------------------------------
 void tTJSNI_WaveSoundBuffer::SetLooping(bool b)

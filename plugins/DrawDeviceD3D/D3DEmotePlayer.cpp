@@ -50,7 +50,10 @@ D3DEmotePlayer::D3DEmotePlayer(iTJSDispatch2* d3dlayer)
 {
     Layer = ncbInstanceAdaptor<D3DLayer>::GetNativeInstance(d3dlayer);
     if (Layer)
+    {
         Device = Layer->Device;
+        Layer->EmotePlayers.push_back(this); // Mikage (GPL-3.0-or-later)
+    }
     // 每实例独立动画状态机和资源缓存；同一实例内支持跨文件索引。
     Impl = new PlayerImpl();
 }
@@ -59,12 +62,26 @@ D3DEmotePlayer::D3DEmotePlayer(iTJSDispatch2* d3dlayer, emoteplayer::ResourceMan
 {
     Layer = ncbInstanceAdaptor<D3DLayer>::GetNativeInstance(d3dlayer);
     if (Layer)
+    {
         Device = Layer->Device;
+        Layer->EmotePlayers.push_back(this); // Mikage (GPL-3.0-or-later)
+    }
     Impl = sharedRM ? new PlayerImpl(sharedRM) : new PlayerImpl();
 }
 
 D3DEmotePlayer::~D3DEmotePlayer()
 {
+    // Mikage (GPL-3.0-or-later): the layer kept compositing this player's last
+    // frame after it was gone. Unbind, and free the layer's targets when no
+    // other player still draws into them.
+    if (Layer)
+    {
+        auto& players = Layer->EmotePlayers;
+        players.erase(std::remove(players.begin(), players.end(), this), players.end());
+        if (players.empty())
+            Layer->ReleaseEmoteTargets();
+        Layer = nullptr;
+    }
     delete Impl;
     Impl = nullptr;
 }

@@ -9,6 +9,7 @@
 #include "krmovie.h"
 
 #include "TVPSkippedMovies.h"
+#include "TVPSkippedVideoOverlay.h"
 #include "tjsNativeLayer.h"
 #include "tjsNativeWindow.h"
 
@@ -308,11 +309,17 @@ void tTJSNI_VideoOverlay::Open(const ttstr& _name)
         name = ttstr(name, param_pos_ind);
     }
 
+    // Mikage (GPL-3.0-or-later): a movie on the skip list gets a do-nothing
+    // stand-in player below, so its stream is never opened. Play() reports the
+    // end of playback for it. This is the same name Play() checks.
+    const bool skipped = TVPIsSkippedMovie(_name);
+
     tTJSBinaryStream* istream = NULL;
-    long size;
+    long size = 0;
     ttstr ext = TVPExtractStorageExt(name).c_str();
     ext.ToLowerCase();
 
+    if (!skipped)
     {
         try
         {
@@ -333,11 +340,30 @@ void tTJSNI_VideoOverlay::Open(const ttstr& _name)
     bool reusedCachedOverlay = false;
     try
     {
-        if (CachedOverlay && CachedOverlayMode == Mode && CachedPlayingFile == _name)
+        if (skipped)
+        {
+            // Mikage (GPL-3.0-or-later): no stream was opened (istream is
+            // NULL), nothing is probed or decoded. The stand-in reports a 1x1
+            // stopped movie, so the layer mode setup below works unchanged.
+            if (CachedOverlay)
+            {
+                CachedOverlay->Release();
+                CachedOverlay = nullptr;
+            }
+            VideoOverlay = new tTVPSkippedVideoOverlay();
+        }
+        // Mikage (GPL-3.0-or-later): never reuse a cached stand-in.
+        else if (CachedOverlay && !TVPIsSkippedVideoOverlay(CachedOverlay) &&
+                 CachedOverlayMode == Mode && CachedPlayingFile == _name)
         {
             reusedCachedOverlay = true;
             VideoOverlay = CachedOverlay;
             CachedOverlay = nullptr;
+            // Mikage (GPL-3.0-or-later): Rewind() reopens the file itself.
+            // istream was only opened to check that the storage exists; free
+            // it before Rewind() can throw, or every replay leaks a stream.
+            delete istream;
+            istream = NULL;
             VideoOverlay->Rewind();
         }
         else
@@ -394,7 +420,8 @@ void tTJSNI_VideoOverlay::Open(const ttstr& _name)
     // to the freshly opened player, plus whether the cached player was reused.
     TVPAddImportantLog(ttstr(TJS_N("(info) Video overlay opened: mode ")) + ttstr((tjs_int)Mode) +
                        TJS_N(", visible ") + ttstr((tjs_int)Visible) + TJS_N(", reused ") +
-                       ttstr((tjs_int)reusedCachedOverlay) + TJS_N(", ") + _name);
+                       ttstr((tjs_int)reusedCachedOverlay) + TJS_N(", skipped ") +
+                       ttstr((tjs_int)skipped) + TJS_N(", ") + _name);
 
     // set Status
     ClearWndProcMessages();
@@ -421,7 +448,12 @@ void tTJSNI_VideoOverlay::Close()
         // player keeps its last decoded frame, which would stay on screen while
         // the closed overlay is held in the reuse cache.
         VideoOverlay->Stop();
-        CachedOverlay = VideoOverlay;
+        // Mikage (GPL-3.0-or-later): a skipped movie's stand-in is not worth
+        // caching, and must never be handed back by Open().
+        if (TVPIsSkippedVideoOverlay(VideoOverlay))
+            VideoOverlay->Release();
+        else
+            CachedOverlay = VideoOverlay;
         VideoOverlay = NULL;
     }
     if (LocalTempStorageHolder)
@@ -457,7 +489,11 @@ void tTJSNI_VideoOverlay::Shutdown()
             VideoOverlay->SetVisible(false);
             // Stop() (not Pause()) takes the player off the compositor; see Close().
             VideoOverlay->Stop();
-            CachedOverlay = VideoOverlay;
+            // Mikage (GPL-3.0-or-later): never cache a skipped movie's stand-in.
+            if (TVPIsSkippedVideoOverlay(VideoOverlay))
+                VideoOverlay->Release();
+            else
+                CachedOverlay = VideoOverlay;
             VideoOverlay = NULL;
         }
     }
@@ -526,7 +562,11 @@ void tTJSNI_VideoOverlay::Play()
     // start playing
     if (VideoOverlay)
     {
-        if (TVPIsSkippedMovie(CachedPlayingFile))
+        // Mikage (GPL-3.0-or-later): the stand-in installed by Open() also
+        // counts. The skip list can change between Open() and Play(); the
+        // stand-in's own Play() reports no status, so a script waiting on
+        // onStatusChanged would wait forever.
+        if (TVPIsSkippedVideoOverlay(VideoOverlay) || TVPIsSkippedMovie(CachedPlayingFile))
         {
             TVPAddImportantLog(ttstr(TJS_N("(info) Video overlay skipped: ")) + CachedPlayingFile);
             ClearWndProcMessages();
@@ -535,7 +575,9 @@ void tTJSNI_VideoOverlay::Play()
             // onStatusChanged (wm/waitmovie) would otherwise wait forever, and
             // throwing from Open would surface as a script error. Open leaves
             // the status at ssStop, so ssPlay must be entered first or the
-            // ssStop below is dropped as an unchanged value.
+            // ssStop below is dropped as an unchanged value. Open() already
+            // avoids opening the file for a skipped movie (a stand-in player
+            // is installed), so nothing is opened or decoded here either.
             SetStatus(ssPlay);
             SetStatusAsync(ssStop);
             return;

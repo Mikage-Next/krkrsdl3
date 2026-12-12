@@ -163,6 +163,8 @@ class tTVPWaveLoopManager;
 class tTJSNI_WaveSoundBuffer : public tTJSNI_BaseWaveSoundBuffer, iTVPDecodeSoundBuffer
 {
     typedef tTJSNI_BaseWaveSoundBuffer inherited;
+    // Mikage (GPL-3.0-or-later): the opened storage, for slow-start logs.
+    ttstr SoundName;
 
 public:
     tTJSNI_WaveSoundBuffer();

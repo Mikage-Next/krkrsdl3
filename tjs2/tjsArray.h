@@ -301,6 +301,8 @@ extern tjs_int32 TJSGetArrayClassID();
 // TJSCreateArrayObject
 //---------------------------------------------------------------------------
 extern iTJSDispatch2* TJSCreateArrayObject(iTJSDispatch2** classout = 0);
+// Mikage (GPL-3.0-or-later): as above, with a subclass instance as the base object.
+extern iTJSDispatch2* TJSCreateArrayObjectWithFactory(tTJSArrayObject* (*factory)());
 //---------------------------------------------------------------------------
 
 //---------------------------------------------------------------------------

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Written for Mikage (https://github.com/Mikage-Next/krkrsdl3); see MIKAGE-NOTICE.md.
 #pragma once
 
 #include <memory>
@@ -157,14 +159,14 @@ public:
     void UpdateTexture(void*, const uint8_t*, int, int, int) override;
     void DestroyTexture(void*) override;
     void SetMask(void*) override;
-    void SetBlendMode(int mode, const float* color) override;
+    void SetBlend(int mode, float opacity, const float* color,
+                  const float* colorModulation) override;
     void DrawMesh(const float*, int, const uint16_t*, int, void*, float,
                   const float* colorModulation = nullptr) override;
     bool SupportsMeshDeformation() const override { return true; }
     bool DrawDeformedMesh(int, int, const TVPMeshDeformSurface*, int, void*, float,
                           const float* colorModulation = nullptr) override;
-    void LayerSetBlend(int method, float opacity, const float* color) override;
-    void LayerDrawRect(void*, float, float, float, float, float, float, float, float) override;
+    void DrawRect(void*, float, float, float, float, float, float, float, float) override;
     bool CaptureFrame(std::vector<uint8_t>& pixels, int& width, int& height, int& pitch) override;
 
 private:
