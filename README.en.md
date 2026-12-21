@@ -57,8 +57,8 @@ Provided by krkrsdl3_build through vcpkg: SDL3, FFmpeg, zlib, oniguruma, libpng,
 
 ## License
 
-- The `mikage` branch as a whole is distributed under the GNU General Public License, version 3 or (at your option) any later version (GPL-3.0-or-later); the full text is in [COPYING](COPYING). Code written for Mikage is GPL-3.0-or-later; see [MIKAGE-NOTICE.md](MIKAGE-NOTICE.md) for the list.
-- The engine source keeps the KiriKiri / Kirikiri Z license and the krkrsdl3 supplementary clause; see [LICENSE](LICENSE). The clause says that when you distribute binaries of a port of a commercial game that runs on this software but was not developed with it, any modified parts must be released as open source.
+- The `mikage` branch as a whole is distributed under the GNU General Public License, version 3 or (at your option) any later version (GPL-3.0-or-later); the full text is in [LICENSE](LICENSE). Code written for Mikage is GPL-3.0-or-later; see [MIKAGE-NOTICE.md](MIKAGE-NOTICE.md) for the list.
+- The engine source keeps the KiriKiri / Kirikiri Z license and the krkrsdl3 supplementary clause; see [licenses/KRKRSDL3-LICENSE.txt](licenses/KRKRSDL3-LICENSE.txt). The clause says that when you distribute binaries of a port of a commercial game that runs on this software but was not developed with it, any modified parts must be released as open source.
 - Part of the span blend shaders in `core/render/backend/` derive from plutovg (MIT); see [MetalSpanComposite-LICENSE.txt](core/render/backend/MetalSpanComposite-LICENSE.txt).
 
 Thanks to everyone who contributed to KiriKiri, Kirikiri Z and krkrsdl3.

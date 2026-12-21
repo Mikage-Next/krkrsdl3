@@ -2,8 +2,8 @@
 
 This is Mikage's fork of [krkrsdl3](https://github.com/krkrsdl3/krkrsdl3), used by the Mikage iOS player.
 
-- The `mikage` branch as a whole is distributed under the GNU General Public License, version 3 or (at your option) any later version (`GPL-3.0-or-later`). The full text is in [COPYING](COPYING).
-- Upstream code keeps its own license: see [LICENSE](LICENSE). Mikage doesn't relicense it, and upstream files can still be used on their own under that license. Its notices must be kept.
+- The `mikage` branch as a whole is distributed under the GNU General Public License, version 3 or (at your option) any later version (`GPL-3.0-or-later`). The full text is in [LICENSE](LICENSE).
+- Upstream code keeps its own license: see [licenses/KRKRSDL3-LICENSE.txt](licenses/KRKRSDL3-LICENSE.txt). Mikage doesn't relicense it, and upstream files can still be used on their own under that license. Its notices must be kept.
 - Code written for Mikage is licensed under the GNU General Public License, version 3 or (at your option) any later version (`GPL-3.0-or-later`):
   - files whose first line is `// SPDX-License-Identifier: GPL-3.0-or-later`;
   - blocks inside upstream files that begin with a `// Mikage (GPL-3.0-or-later):` comment.
