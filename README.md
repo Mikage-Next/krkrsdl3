@@ -57,6 +57,7 @@
 
 ## 许可证
 
+- `mikage` 分支整体以 GNU 通用公共许可证第 3 版或（由你选择）任何更新版本（GPL-3.0-or-later）分发，全文见 [COPYING](COPYING)。为 Mikage 编写的代码均为 GPL-3.0-or-later，清单见 [MIKAGE-NOTICE.md](MIKAGE-NOTICE.md)。
 - 引擎源码沿用 KiriKiri / 吉里吉里Z 的许可证及 krkrsdl3 补充条款，见 [LICENSE](LICENSE)。补充条款要求：分发用本软件运行的、并非基于本软件开发的商业游戏移植版二进制时，如有修改，修改部分必须全部开源。
 - `core/render/backend/` 中的 span 混合着色器部分源自 plutovg（MIT），见 [MetalSpanComposite-LICENSE.txt](core/render/backend/MetalSpanComposite-LICENSE.txt)。
 
