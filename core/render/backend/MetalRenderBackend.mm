@@ -419,6 +419,9 @@ simd_float4 Color(const float* c)
 {
     return c ? simd_make_float4(c[0], c[1], c[2], c[3]) : simd_make_float4(0, 0, 0, 0);
 }
+
+MetalFrameScaler frameScaler = nullptr;
+void* frameScalerContext = nullptr;
 } // namespace
 
 struct MetalRenderBackend::Impl
@@ -1501,6 +1504,18 @@ struct MetalRenderBackend::Impl
     {
         return SnapshotRegion(r, 0, 0, r->width, r->height);
     }
+    bool ScaleWindow(id<MTLTexture> output)
+    {
+        if (!frameScaler || windows.size() != 1) return false;
+        const auto& draw = windows.front();
+        if (!draw.texture || draw.width <= 0 || draw.height <= 0) return false;
+        // The host opens its own encoders on this command buffer.
+        EndUpload("scaler");
+        EndMesh();
+        EndOrdinary();
+        return frameScaler(frameScalerContext, (__bridge void*)Commands(), (__bridge void*)draw.texture,
+                           (__bridge void*)output, draw.x, draw.y, draw.width, draw.height);
+    }
     void DrawWindows(id<MTLTexture> output, id<MTLRenderPipelineState> pipeline)
     {
         id<MTLRenderCommandEncoder> e = Pass(output, true, pipeline == windowPipeline ?
@@ -1832,6 +1847,11 @@ double MetalRenderBackend::GetPresentationWaitTimeMilliseconds() const
 {
     return impl_->lastPresentationWaitMS;
 }
+void SetMetalFrameScaler(MetalFrameScaler scaler, void* context)
+{
+    frameScaler = scaler;
+    frameScalerContext = scaler ? context : nullptr;
+}
 void MetalRenderBackend::BeginFrame(int w, int h)
 {
     const uint64_t now=SDL_GetTicksNS();
@@ -1913,7 +1933,8 @@ void MetalRenderBackend::EndFrame()
                 drawableWaitMS = static_cast<double>(drawableWaitNS) / 1000000.0;
                 p.ReportSlowWait(Impl::DrawableWait, drawableWaitNS);
                 if (drawable) {
-                    p.DrawWindows(drawable.texture, p.windowPipeline);
+                    if (!p.ScaleWindow(drawable.texture))
+                        p.DrawWindows(drawable.texture, p.windowPipeline);
                     std::shared_ptr<static_presentation::Record> record;
                     if(trackPresentation)try {record=p.presentationPolicy.Track(std::move(signature));}
                     catch(const std::bad_alloc&) {p.presentationPolicy.Invalidate();p.staticPresentEnabled=false;}

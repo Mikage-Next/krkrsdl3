@@ -78,6 +78,18 @@ struct Sampler
 };
 }
 
+// Lets the host enlarge the game's picture itself. Called while a frame is
+// being presented, with no encoder open: commandBuffer is an
+// id<MTLCommandBuffer>, source and target id<MTLTexture>; the rectangle is
+// where the picture goes in target, in pixels. Returns true when it encoded
+// the whole target, bars included; otherwise the frame is drawn as usual.
+// Only frames made of a single picture are offered (no movie overlays).
+using MetalFrameScaler = bool (*)(void* context, void* commandBuffer, void* source, void* target,
+                                  double x, double y, double width, double height);
+// Null removes it. Follow with TVPInvalidatePresentation to redraw a still
+// picture.
+void SetMetalFrameScaler(MetalFrameScaler scaler, void* context);
+
 // Native Metal compositor and offscreen renderer. All calls run on the SDL main thread.
 class MetalRenderBackend final : public iTVPRenderBackend
 {
