@@ -496,8 +496,6 @@ iTJSDispatch2* TVPCreateMenuItemObject(iTJSDispatch2* window)
     {
         _menuitemclass = new tTJSNC_MenuItem();
         TJS_REGISTER_STATIC_HEAP(_menuitemclass);
-        TJS_REGISTER_STATIC_HEAP(textToKeycodeMap);
-        TJS_REGISTER_STATIC_HEAP(textToKeycodeMap);
     }
 
     iTJSDispatch2* out;
@@ -592,8 +590,7 @@ tjs_error PropSet(tjs_uint32 flag,
 {
     return TJS_E_ACCESSDENYED;
 }
-}
-*gWindowMenuProperty;
+};
 
 static bool SetShortCutKeyCode(ttstr text, int key, bool force)
 {
@@ -683,32 +680,22 @@ TJS_END_NATIVE_STATIC_PROP_DECL_OUTER(cls, keycodeToText)
 if (!textToKeycodeMap)
 {
     CreateShortCutKeyCodeTable();
+    TJS_REGISTER_STATIC_HEAP(textToKeycodeMap);
+    TJS_REGISTER_STATIC_HEAP(keycodeToTextList);
+}
 
-    tTJSVariant val;
-
+// Every script engine has its own Window class, so attach "menu" on every call.
+{
     iTJSDispatch2* global = TVPGetScriptDispatch();
-
+    tTJSVariant win;
+    if (TJS_SUCCEEDED(global->PropGet(0, TJS_N("Window"), NULL, &win, global)))
     {
-        gWindowMenuProperty = new WindowMenuProperty();
-        val = tTJSVariant(gWindowMenuProperty);
-        gWindowMenuProperty->Release();
-        tTJSVariant win;
-        if (TJS_SUCCEEDED(global->PropGet(0, TJS_N("Window"), NULL, &win, global)))
-        {
-            iTJSDispatch2* obj = win.AsObjectNoAddRef();
-            obj->PropSet(TJS_MEMBERENSURE, TJS_N("menu"), NULL, &val, obj);
-            win.Clear();
-        }
-        val.Clear();
-
-        //-----------------------------------------------------------------------
-        iTJSDispatch2* tjsclass = TVPCreateNativeClass_MenuItem();
-        val = tTJSVariant(tjsclass);
-        tjsclass->Release();
-        global->PropSet(TJS_MEMBERENSURE, TJS_N("MenuItem"), NULL, &val, global);
-        //-----------------------------------------------------------------------
+        WindowMenuProperty* prop = new WindowMenuProperty();
+        tTJSVariant val(prop);
+        prop->Release();
+        iTJSDispatch2* obj = win.AsObjectNoAddRef();
+        obj->PropSet(TJS_MEMBERENSURE, TJS_N("menu"), NULL, &val, obj);
     }
-
     global->Release();
 }
 
