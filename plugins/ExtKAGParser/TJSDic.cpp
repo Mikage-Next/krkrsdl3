@@ -2,6 +2,7 @@
 #include "TJSDic.h"
 #include "TJSAry.h"
 #include "tjsDictionary.h"
+#include "tjsNative.h"
 #include "TVPScript.h"
 #include "TVPMsg.h"
 
@@ -39,6 +40,10 @@ void tTJSDic::init_tTJSDic() {
         if (TJS_FAILED(err))
             TVPThrowExceptionMessage(TJS_N("tTJSDic: can not get 'assignStruct' method of Dictionary"));
         DicAssignStruct = val.AsObject();
+
+        // These methods belong to this script engine and are freed with it.
+        TJSAddStaticToRegisterHeap([](void*) { DicClear = DicAssign = DicAssignStruct = NULL; },
+                                   NULL);
     }
 
     iTJSDispatch2 *dic = TJSCreateDictionaryObject();
