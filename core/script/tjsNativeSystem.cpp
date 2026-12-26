@@ -725,6 +725,8 @@ TJS_END_NATIVE_STATIC_PROP_DECL_OUTER(cls, savedGamesPath)
 //----------------------------------------------------------------------
 TJS_BEGIN_NATIVE_PROP_DECL(title){
     TJS_BEGIN_NATIVE_PROP_GETTER{if (!TVPAppTitleInit){TVPAppTitleInit = true;
+// The next game has its own title.
+TJSAddStaticToRegisterHeap([](void*) { TVPAppTitleInit = false; }, NULL);
 TVPAppTitle = TVPGetWindowTitle();
 }
 *result = TVPAppTitle;

@@ -132,6 +132,8 @@ static void InitRegisterData()
     static bool dataInited = false;
     if (!dataInited)
     {
+        // Don't answer from the previous game's data.
+        RegisterData.Clear();
         ttstr regfile = TVPProjectDir + TJS_N("RegisterData.tjs");
         if (TVPIsExistentStorageNoSearch(regfile))
         {
