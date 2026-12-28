@@ -291,59 +291,58 @@ void emotenoderef::progress(float tick, std::vector<emoteRender>& renderList, em
             ((frame->type != 2) ||
              (frame->type == 2 && nextframe->type == 2))) // 存在下一帧则对关键帧进行插值
         {
+            // SPDX-SnippetBegin
+            // SPDX-License-Identifier: GPL-3.0-or-later
+            // Mikage (GPL-3.0-or-later): each value follows the keyframe's easing curve
+            // (motionplayer.dll), and the position its path.
             const double x = resolveFrameCoordinate(frame->coordX, lim.originX, lim.width);
             const double y = resolveFrameCoordinate(frame->coordY, lim.originY, lim.height);
             const double nextX = resolveFrameCoordinate(nextframe->coordX, lim.originX, lim.width);
             const double nextY = resolveFrameCoordinate(nextframe->coordY, lim.originY, lim.height);
+            const double ratio = (currTick - frame->time) / (nextframe->time - frame->time);
+            const EmoteFrameCurves* curves = frame->curves.get();
+            const auto eased = [&](EmoteCurve EmoteFrameCurves::*curve) {
+                return curves ? (curves->*curve).eval(ratio) : ratio;
+            };
+            const double atCoord = eased(&EmoteFrameCurves::coord);
+            const double atOpacity = eased(&EmoteFrameCurves::opacity);
+            const double atAngle = eased(&EmoteFrameCurves::angle);
+            const double atZoom = eased(&EmoteFrameCurves::zoom);
+            const double atSlant = eased(&EmoteFrameCurves::slant);
+            const auto mix = [](double from, double to, double at) { return from + (to - from) * at; };
 
             // 坐标
-            currCoordx =
-                (x + (nextX - x) /
-                                     (nextframe->time - frame->time) * (currTick - frame->time));
-            currCoordy =
-                (y + (nextY - y) /
-                                     (nextframe->time - frame->time) * (currTick - frame->time));
-            currCoordz =
-                (frame->coordZ + (nextframe->coordZ - frame->coordZ) /
-                                     (nextframe->time - frame->time) * (currTick - frame->time));
-            // 透明度
-            currOpa = (frame->opa + (nextframe->opa - frame->opa) /
-                                        (nextframe->time - frame->time) * (currTick - frame->time));
-            // 变换参数(太sb了，感觉180才是分界点)
-            if (nextframe->angle < 180 && frame->angle > 180) // 从 小360 到大0
+            if (curves && curves->path.valid())
             {
-                currAngle = (frame->angle - 360 +
-                             (nextframe->angle + 360 - frame->angle) /
-                                 (nextframe->time - frame->time) * (currTick - frame->time));
-            }
-            else if (nextframe->angle > 180 && frame->angle < 180) // 从 大0 到 小360
-            {
-                currAngle =
-                    (frame->angle + (nextframe->angle - 360 - frame->angle) /
-                                        (nextframe->time - frame->time) * (currTick - frame->time));
+                double along = 0, across = 0;
+                curves->path.eval(atCoord, along, across);
+                currCoordx = x + (nextX - x) * along - (nextY - y) * across;
+                currCoordy = y + (nextY - y) * along + (nextX - x) * across;
             }
             else
             {
-                currAngle =
-                    (frame->angle + (nextframe->angle - frame->angle) /
-                                        (nextframe->time - frame->time) * (currTick - frame->time));
+                currCoordx = mix(x, nextX, atCoord);
+                currCoordy = mix(y, nextY, atCoord);
             }
-            currSx = (frame->sx + (nextframe->sx - frame->sx) / (nextframe->time - frame->time) *
-                                      (currTick - frame->time));
-            currSy = (frame->sy + (nextframe->sy - frame->sy) / (nextframe->time - frame->time) *
-                                      (currTick - frame->time));
-            currZx = (frame->zx + (nextframe->zx - frame->zx) / (nextframe->time - frame->time) *
-                                      (currTick - frame->time));
-            currZy = (frame->zy + (nextframe->zy - frame->zy) / (nextframe->time - frame->time) *
-                                      (currTick - frame->time));
-            currOx = (frame->ox + (nextframe->ox - frame->ox) / (nextframe->time - frame->time) *
-                                      (currTick - frame->time));
-            currOy = (frame->oy + (nextframe->oy - frame->oy) / (nextframe->time - frame->time) *
-                                      (currTick - frame->time));
+            currCoordz = mix(frame->coordZ, nextframe->coordZ, atCoord);
+            // 透明度
+            currOpa = mix(frame->opa, nextframe->opa, atOpacity);
+            // 变换参数(太sb了，感觉180才是分界点)
+            double fromAngle = frame->angle, toAngle = nextframe->angle;
+            if (toAngle < 180 && fromAngle > 180) // 从 小360 到大0
+                fromAngle -= 360;
+            else if (toAngle > 180 && fromAngle < 180) // 从 大0 到 小360
+                toAngle -= 360;
+            currAngle = mix(fromAngle, toAngle, atAngle);
+            currSx = mix(frame->sx, nextframe->sx, atSlant);
+            currSy = mix(frame->sy, nextframe->sy, atSlant);
+            currZx = mix(frame->zx, nextframe->zx, atZoom);
+            currZy = mix(frame->zy, nextframe->zy, atZoom);
+            currOx = mix(frame->ox, nextframe->ox, ratio);
+            currOy = mix(frame->oy, nextframe->oy, ratio);
             // 偏移
-            currTimeOffset = (frame->timeOffset + (nextframe->timeOffset - frame->timeOffset) /
-                                                      (nextframe->time - frame->time) *
-                                                      (currTick - frame->time));
+            currTimeOffset = mix(frame->timeOffset, nextframe->timeOffset, ratio);
+            // SPDX-SnippetEnd
             // 网格参数
             if (frame->hasbp || nextframe->hasbp)
             {
@@ -583,12 +582,21 @@ void emotenoderef::progress(float tick, std::vector<emoteRender>& renderList, em
                 SDL_GetTicksNS() - submotionRebuildStarted, submotionCreated);
             // SPDX-SnippetBegin
             // SPDX-License-Identifier: GPL-3.0-or-later
-            // Mikage (GPL-3.0-or-later): a looping motion loops over its own length,
-            // whatever the length of the loop that shows it. This node's tick is
-            // already wrapped by the parent (a 1-frame parent would hold it at 0).
-            const float childTick = currentMtn->loopTime >= 0 ? refMtn->clock : tick;
+            // Mikage (GPL-3.0-or-later): as in motionplayer.dll, a sub-motion starts
+            // at its keyframe, plus the keyframe's timeOffset. A looping one then runs
+            // on the unwrapped clock: this node's tick is already wrapped by the parent
+            // (a 1-frame parent would hold it at 0). Parameterized nodes pick their
+            // keyframe by value, not time.
+            float childTick = currentMtn->loopTime >= 0 ? refMtn->clock : tick;
+            float offset = currTimeOffset;
+            if (currentNode->_filePtr->isMotion && frame)
+            {
+                offset = float(frame->timeOffset);
+                if (!currentNode->isParameterize && currentNode->type != 12)
+                    childTick -= float(frame->time);
+            }
             // SPDX-SnippetEnd
-            currentMtnRef->progress(childTick + currTimeOffset, chain,
+            currentMtnRef->progress(childTick + offset, chain,
                             {originX, originY, width, height, lim.zMax, lim.viewW, lim.viewH});
         }
     }
@@ -906,14 +914,18 @@ void emotemotionref::progress(float tick, std::vector<emoteRender>& renderList, 
     //  注意: ref的progress内部会通过_parentMotion递归处理children和sub-motion
     for (auto ch : currentMotion->layer)
     {
+        // SPDX-SnippetBegin
+        // SPDX-License-Identifier: GPL-3.0-or-later
+        // Mikage (GPL-3.0-or-later): past the end a looping motion goes back to
+        // loopTime, so what comes before loopTime plays once (motionplayer.dll).
         float actualTick = tick;
-        if (currentMotion->loopTime >= 0)
+        const double loopTime = currentMotion->loopTime, lastTime = currentMotion->lastTime;
+        if (loopTime >= 0 && tick >= lastTime)
         {
-            if (currentMotion->loopTime == 0)
-                actualTick = std::fmod(tick, currentMotion->lastTime);
-            else
-                actualTick = std::fmod(tick, currentMotion->loopTime);
+            const double span = lastTime - loopTime;
+            actualTick = float(span > 0 ? loopTime + std::fmod(tick - loopTime, span) : loopTime);
         }
+        // SPDX-SnippetEnd
 
         // Layers share the caller's chain; a type 2 layer starts without the
         // inherited mask, which is put back afterwards.

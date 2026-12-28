@@ -272,6 +272,72 @@ EmoteSharedResourceCacheStats GetSharedEmoteResourceCacheStats()
 
 #pragma region Base
 
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Mikage (GPL-3.0-or-later): keyframe curve and path readers.
+namespace
+{
+    void readReals(emotefile* file, std::map<std::string, uint32_t>& map, const char* key,
+                   std::vector<double>& out)
+    {
+        const auto found = map.find(key);
+        if (found == map.end())
+            return;
+        std::vector<uint32_t> list;
+        file->parseList(list, found->second);
+        out.resize(list.size());
+        for (size_t i = 0; i < list.size(); ++i)
+            file->parseReal(out[i], list[i]);
+    }
+
+    void readFrameCurves(emotefile* file, std::map<std::string, uint32_t>& content,
+                         std::shared_ptr<const EmoteFrameCurves>& out)
+    {
+        auto curves = std::make_shared<EmoteFrameCurves>();
+        bool any = false;
+        const std::pair<const char*, EmoteCurve*> eased[] = {
+            {"ccc", &curves->coord}, {"occ", &curves->opacity}, {"acc", &curves->angle},
+            {"zcc", &curves->zoom},  {"scc", &curves->slant}};
+        for (const auto& entry : eased)
+        {
+            const auto found = content.find(entry.first);
+            std::map<std::string, uint32_t> map;
+            if (found == content.end() || !file->parseObject(map, found->second))
+                continue;
+            readReals(file, map, "x", entry.second->x);
+            readReals(file, map, "y", entry.second->y);
+            any = any || entry.second->valid();
+        }
+        const auto found = content.find("cp");
+        std::map<std::string, uint32_t> map;
+        if (found != content.end() && file->parseObject(map, found->second))
+        {
+            EmotePath& path = curves->path;
+            readReals(file, map, "x", path.x);
+            readReals(file, map, "y", path.y);
+            readReals(file, map, "t", path.t);
+            const auto speeds = map.find("s");
+            std::vector<uint32_t> list;
+            if (speeds != map.end())
+                file->parseList(list, speeds->second);
+            for (const uint32_t offset : list)
+            {
+                std::map<std::string, uint32_t> segment;
+                path.s.emplace_back();
+                if (!file->parseObject(segment, offset))
+                    continue;
+                readReals(file, segment, "x", path.s.back().x);
+                readReals(file, segment, "y", path.s.back().y);
+                readReals(file, segment, "p", path.s.back().p);
+            }
+            any = any || path.valid();
+        }
+        if (any)
+            out = std::move(curves);
+    }
+}
+// SPDX-SnippetEnd
+
 emoteframe::emoteframe(emotefile* filePtr, uint32_t startOffset) : _filePtr(filePtr)
 {
     // dic
@@ -338,73 +404,24 @@ emoteframe::emoteframe(emotefile* filePtr, uint32_t startOffset) : _filePtr(file
         {
             filePtr->parseReal(oy, it->second);
         }
-        it = _rootData.find("zcc");
-        if (it != _rootData.end())
+        // SPDX-SnippetBegin
+        // SPDX-License-Identifier: GPL-3.0-or-later
+        // Mikage (GPL-3.0-or-later): easing curves, path and the start offset of the
+        // motion this keyframe shows (the krkr form names it in src).
+        if (filePtr->isMotion)
+            readFrameCurves(filePtr, _rootData, curves);
+        if (filePtr->isMotion && filePtr->isKrkr)
         {
-            std::map<std::string, uint32_t> zcc_map;
-            if (filePtr->parseObject(zcc_map, it->second))
+            const auto motion = _rootData.find("motion");
+            std::map<std::string, uint32_t> map;
+            if (motion != _rootData.end() && filePtr->parseObject(map, motion->second))
             {
-                haszcc = true;
-                // c
-                std::vector<uint32_t> zcc_list;
-                filePtr->parseList(zcc_list, zcc_map["c"]);
-                if (zcc_list.size() == 2)
-                {
-                    for (int i = 0; i < 2; i++)
-                        filePtr->parseReal(zcc_c[i], zcc_list[i]);
-                }
-                // x
-                zcc_list.clear();
-                filePtr->parseList(zcc_list, zcc_map["x"]);
-                if (zcc_list.size() == 4)
-                {
-                    for (int i = 0; i < 4; i++)
-                        filePtr->parseReal(zcc_x[i], zcc_list[i]);
-                }
-                // y
-                zcc_list.clear();
-                filePtr->parseList(zcc_list, zcc_map["y"]);
-                if (zcc_list.size() == 4)
-                {
-                    for (int i = 0; i < 4; i++)
-                        filePtr->parseReal(zcc_y[i], zcc_list[i]);
-                }
+                const auto offset = map.find("timeOffset");
+                if (offset != map.end())
+                    filePtr->parseReal(timeOffset, offset->second);
             }
         }
-        // ccc
-        it = _rootData.find("ccc");
-        if (it != _rootData.end())
-        {
-            std::map<std::string, uint32_t> ccc_map;
-            if (filePtr->parseObject(ccc_map, it->second))
-            {
-                hasccc = true;
-                // c
-                std::vector<uint32_t> ccc_list;
-                filePtr->parseList(ccc_list, ccc_map["c"]);
-                if (ccc_list.size() == 2)
-                {
-                    for (int i = 0; i < 2; i++)
-                        filePtr->parseReal(ccc_c[i], ccc_list[i]);
-                }
-                // x
-                ccc_list.clear();
-                filePtr->parseList(ccc_list, ccc_map["x"]);
-                if (ccc_list.size() == 4)
-                {
-                    for (int i = 0; i < 4; i++)
-                        filePtr->parseReal(ccc_x[i], ccc_list[i]);
-                }
-                // y
-                ccc_list.clear();
-                filePtr->parseList(ccc_list, ccc_map["y"]);
-                if (ccc_list.size() == 4)
-                {
-                    for (int i = 0; i < 4; i++)
-                        filePtr->parseReal(ccc_y[i], ccc_list[i]);
-                }
-            }
-        }
+        // SPDX-SnippetEnd
         // src
         if (filePtr->isKrkr)
         {

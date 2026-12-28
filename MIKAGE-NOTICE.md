@@ -59,6 +59,7 @@ Files written for Mikage:
 - `plugins/AMVDecodedFrameCache.h`
 - `plugins/LayerExDraw/SpanCapture.h`
 - `plugins/ScopedLayerPixels.h`
+- `plugins/emoteplayer/emotecurve.h`
 - `plugins/emoteplayer/emoteperformance.h`
 - `plugins/emoteplayer/emoteresourcecache.h`
 - `plugins/emoteplayer/emotesession.h`

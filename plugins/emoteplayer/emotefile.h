@@ -10,6 +10,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
+#include "emotecurve.h"
 #include "emotephysics.h"
 #include "psbfile/PSBData.h"
 #include "TVPCompositor.h"
@@ -67,14 +68,12 @@ public:
     // PSB 未写 color 时保持 false。缺省 0 不是中性色；中性是 0xff808080。
     bool hasColor = false;
     std::string src;
-    bool haszcc = false;
-    std::array<double, 2> zcc_c = {0}; // 缩放曲线
-    std::array<double, 4> zcc_x = {0};
-    std::array<double, 4> zcc_y = {0};
-    bool hasccc = false;
-    std::array<double, 2> ccc_c = {0}; // 坐标曲线
-    std::array<double, 4> ccc_x = {0};
-    std::array<double, 4> ccc_y = {0};
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: GPL-3.0-or-later
+    // Mikage (GPL-3.0-or-later): easing curves and path towards the next
+    // keyframe, null when the keyframe has none.
+    std::shared_ptr<const EmoteFrameCurves> curves;
+    // SPDX-SnippetEnd
 
     // mesh
     bool hasbp = false;
