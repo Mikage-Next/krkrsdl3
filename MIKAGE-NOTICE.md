@@ -60,6 +60,7 @@ Files written for Mikage:
 - `plugins/LayerExDraw/SpanCapture.h`
 - `plugins/ScopedLayerPixels.h`
 - `plugins/emoteplayer/emotecurve.h`
+- `plugins/emoteplayer/emoteparticle.h`
 - `plugins/emoteplayer/emoteperformance.h`
 - `plugins/emoteplayer/emoteresourcecache.h`
 - `plugins/emoteplayer/emotesession.h`

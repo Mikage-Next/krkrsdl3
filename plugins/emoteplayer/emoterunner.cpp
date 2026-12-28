@@ -100,6 +100,8 @@ void emotenoderef::checkDrawStatus(float tick, std::vector<emoteRender>& renderL
             }
             else if (strcmp(token.c_str(), "shape") == 0)
                 resolved.kind = Source::Shape;
+            else if (token == "particle")
+                resolved.kind = Source::Particle; // Mikage (GPL-3.0-or-later)
             else
             {
                 // Logged when the frame is first resolved, not on every tick.
@@ -126,7 +128,8 @@ void emotenoderef::checkDrawStatus(float tick, std::vector<emoteRender>& renderL
         // 设置混色
         currbm = frame->bm;
     }
-    else if (_source.kind == Source::Motion || _source.kind == Source::Layout)
+    else if (_source.kind == Source::Motion || _source.kind == Source::Layout ||
+             _source.kind == Source::Particle)
     {
         // 部分导出的 PSB 会剥离 shape 帧的 src 字段
         //（content 仅剩 coord/mask/zx/zy），解析后 src 落到默认值 "layout"，
@@ -601,6 +604,13 @@ void emotenoderef::progress(float tick, std::vector<emoteRender>& renderList, em
         }
     }
 
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: GPL-3.0-or-later
+    // Mikage (GPL-3.0-or-later): particle layers.
+    if (currentNode->emitter && !refTop->samplingPhysics && refMtn != nullptr)
+        updateParticles(tick, chain, pushed && isNeedDraw,
+                        {originX, originY, width, height, lim.zMax, lim.viewW, lim.viewH});
+    // SPDX-SnippetEnd
     // Hand the chain back as it came in.
     if (pushed)
         chain.pop_back();
@@ -611,6 +621,187 @@ void emotenoderef::progress(float tick, std::vector<emoteRender>& renderList, em
         chain.front().layerNode.resize(savedRootLayers);
     }
 }
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Mikage (GPL-3.0-or-later): particle layers (motionplayer.dll).
+void emotenoderef::updateParticles(float tick, std::vector<emoteRender>& chain, bool emitting,
+                                   const emotelimit& lim)
+{
+    if (chain.empty()) return;
+    const EmoteEmitterSettings& settings = *currentNode->emitter;
+    const EmoteEmitterFrame* emit = emitting && frame ? frame->particle.get() : nullptr;
+    if (emit && emit->fmin <= 0) emit = nullptr;
+    if (!_emitter)
+    {
+        if (!emit) return;
+        _emitter = std::make_shared<EmoteEmitterState>();
+        _emitter->serial = refTop->particleSerial;
+    }
+    EmoteEmitterState& state = *_emitter;
+    if (state.serial != refTop->particleSerial && state.serial + 1 != refTop->particleSerial)
+    {
+        // Hidden or restarted since the last update: its particles are gone.
+        state.particles.clear();
+        state.frame = nullptr;
+    }
+    const double delta = state.serial == refTop->particleSerial ? 0 : refTop->particleDelta;
+    state.serial = refTop->particleSerial;
+
+    // Move the particles already flying; a finished one-shot motion removes its particle.
+    const double slowdown = settings.accel != 1.0 ? std::pow(settings.accel, delta / 60.0) : 1.0;
+    for (auto& p : state.particles)
+    {
+        p.age += delta;
+        p.x += p.vx * delta;
+        p.y += p.vy * delta;
+        p.vx *= slowdown;
+        p.vy *= slowdown;
+    }
+    state.particles.erase(
+        std::remove_if(state.particles.begin(), state.particles.end(),
+                       [](const EmoteParticle& p) {
+                           const emotemotion* motion = p.motion->currentMotion;
+                           return motion->loopTime < 0 && p.age >= motion->lastTime;
+                       }),
+        state.particles.end());
+
+    int count = 0;
+    if (emit)
+    {
+        // A keyframe starts when the node moves to it, or the motion loops back.
+        const bool started = state.frame != frame || tick < state.tick;
+        if (emit->trigger == 1)
+        {
+            if (started) count = int(refTop->randomBetween(emit->fmin, emit->fmax));
+        }
+        else if (emit->trigger == 0)
+        {
+            const auto interval = [&] {
+                const double rate = refTop->randomBetween(emit->fmin, std::max(emit->fmin, emit->fmax));
+                return 60.0 / rate;
+            };
+            if (state.frame == nullptr) state.timer = interval();
+            state.timer -= delta;
+            while (state.timer <= 0 && count < 256)
+            {
+                ++count;
+                state.timer += interval();
+            }
+            state.timer = std::min(state.timer, 60.0 / emit->fmin);
+        }
+        state.tick = tick;
+    }
+    state.frame = emit ? frame : nullptr;
+
+    if (count > 0 && !settings.motions.empty())
+    {
+        // Where the layer is in player space: the chain above it without the player's
+        // own placement and projection, applied to points of the layer.
+        std::vector<emoteRender> local(chain);
+        emoteRender identity;
+        identity.type = 3;
+        local.front() = identity;
+        emoteSurfaceEvaluator evaluator(local);
+        const auto place = [&](double x, double y) {
+            float px = 0, py = 0;
+            evaluator.evaluate(float(x), float(y), px, py);
+            return glm::dvec2(px, -py);
+        };
+        const glm::dvec2 origin = place(0, 0);
+        const glm::dvec2 axisX = place(1, 0) - origin;
+        const double facing = std::atan2(axisX.y, axisX.x);
+        constexpr double pi = 3.14159265358979323846;
+
+        for (int i = 0; i < count; ++i)
+        {
+            const size_t pick = std::min(
+                settings.motions.size() - 1,
+                size_t(refTop->randomBetween(0, double(settings.motions.size()))));
+            emotemotion* motion = refTop->findmotionByName(settings.motions[pick]);
+            if (!motion) continue;
+
+            // The emitting area is 32 layer units across, scaled by the layer's zoom.
+            double x = 0, y = 0;
+            if (settings.shape == EmoteEmitterSettings::Ellipse)
+            {
+                const double turn = refTop->randomBetween(0, 2 * pi);
+                const double radius = 16.0 * std::sqrt(refTop->randomBetween(0, 1));
+                x = std::cos(turn) * radius;
+                y = std::sin(turn) * radius;
+            }
+            else if (settings.shape == EmoteEmitterSettings::Rect)
+            {
+                x = refTop->randomBetween(-16, 16);
+                y = refTop->randomBetween(-16, 16);
+            }
+            const glm::dvec2 at = place(x - currOx, y - currOy);
+            const glm::dvec2 out = at - origin;
+
+            EmoteParticle p;
+            p.motion = std::make_unique<emotemotionref>(motion, refTop, this);
+            p.x = at.x;
+            p.y = at.y;
+
+            double speed = refTop->randomBetween(emit->vmin, emit->vmax);
+            double direction = facing;
+            if (settings.flyDirection == 1)
+                direction = std::atan2(out.y, out.x);
+            else if (settings.flyDirection == 2)
+            {
+                // Arrive at the middle as the particle's motion ends.
+                direction = std::atan2(out.y, out.x) + pi;
+                const double distance = std::hypot(out.x, out.y);
+                const double frames = std::max(1.0, motion->lastTime);
+                speed = settings.accel == 1.0 || settings.accel <= 0
+                            ? distance / frames
+                            : distance * std::log(settings.accel) /
+                                  (std::pow(settings.accel, frames / 60.0) - 1.0) / 60.0;
+            }
+            direction += refTop->randomBetween(-emit->range, emit->range) * pi / 180.0;
+            p.zoom = float(refTop->randomBetween(emit->zmin, emit->zmax));
+            if (settings.zoomToVelocity == 1)
+                speed *= p.zoom;
+            else if (settings.zoomToVelocity == 2 && settings.flyDirection != 2 && p.zoom != 0)
+                speed /= p.zoom;
+            p.vx = std::cos(direction) * speed;
+            p.vy = std::sin(direction) * speed;
+            double angle = std::fmod(refTop->randomBetween(emit->amin, emit->amax), 360.0);
+            p.angle = float(angle < 0 ? angle + 360.0 : angle);
+            state.particles.push_back(std::move(p));
+        }
+        if (settings.maxNum > 0 && state.particles.size() > size_t(settings.maxNum))
+            state.particles.erase(state.particles.begin(),
+                                  state.particles.end() - settings.maxNum);
+    }
+
+    if (!state.particles.empty() || (emit && emit->trigger == 0))
+        refTop->particlesLive = true;
+
+    // Each particle is its own motion, placed in player space: it takes the player's
+    // placement and the opacity above the layer, but not the layer's later movement.
+    float opacity = 1.0f;
+    for (size_t i = 1; i < chain.size(); ++i)
+        opacity *= chain[i].opa;
+    std::vector<emoteRender> own;
+    for (auto& p : state.particles)
+    {
+        own.assign(1, chain.front());
+        emoteRender placed;
+        placed.type = 3;
+        placed.opa = opacity;
+        placed.currCoordx = float(p.x);
+        placed.currCoordy = float(p.y);
+        placed.currAngle = p.angle;
+        placed.currZx = placed.currZy = p.zoom;
+        placed.originX = lim.originX;
+        placed.originY = lim.originY;
+        placed.width = lim.width;
+        placed.height = lim.height;
+        own.push_back(placed);
+        p.motion->progress(float(p.age), own, lim);
+    }
+}
+// SPDX-SnippetEnd
 bool emotenoderef::containsCurrentMesh(float x, float y) const
 {
     if (!_useGPUDeform)
@@ -969,6 +1160,13 @@ void emotemotionref::collectDrawNodes()
         emotenoderef* current = _drawStack.back();
         _drawStack.pop_back();
 
+        // Mikage (GPL-3.0-or-later): particles draw where their layer does, the
+        // oldest first (the stack pops the last one pushed first).
+        if (current->_emitter && current->_emitter->serial == refTop->particleSerial)
+            for (auto p = current->_emitter->particles.rbegin();
+                 p != current->_emitter->particles.rend(); ++p)
+                for (auto& node : p->motion->_nodeCache)
+                    _drawStack.push_back(&node);
         if (current->currentMtn == nullptr)
         {
             _drawScratch.push_back(current);
@@ -1196,6 +1394,16 @@ void emoteengine::progress(float tick, std::vector<emoteRender>& renderList, emo
     if (replaced)
         _mainMotionRef = std::make_shared<emotemotionref>(_mainmotion, this);
 
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: GPL-3.0-or-later
+    // Mikage (GPL-3.0-or-later): particle layers.
+    // A restart (new motion, or the clock set back) drops every particle.
+    const bool restarted = replaced || controlTick < _particleClock;
+    particleDelta = restarted ? 0 : controlTick - _particleClock;
+    particleSerial += restarted ? 2 : 1;
+    _particleClock = controlTick;
+    particlesLive = false;
+    // SPDX-SnippetEnd
     _mainMotionRef->progress(tick, renderList, lim);
     _mainMotionRef->collectDrawNodes();
 }

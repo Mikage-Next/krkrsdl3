@@ -11,6 +11,7 @@
 #include <glm/gtc/type_ptr.hpp>
 
 #include "emotecurve.h"
+#include "emoteparticle.h"
 #include "emotephysics.h"
 #include "psbfile/PSBData.h"
 #include "TVPCompositor.h"
@@ -73,6 +74,8 @@ public:
     // Mikage (GPL-3.0-or-later): easing curves and path towards the next
     // keyframe, null when the keyframe has none.
     std::shared_ptr<const EmoteFrameCurves> curves;
+    // What a particle layer emits from this keyframe, else null.
+    std::shared_ptr<const EmoteEmitterFrame> particle;
     // SPDX-SnippetEnd
 
     // mesh
@@ -121,6 +124,11 @@ public:
     std::vector<std::string> stencilCompositeMaskLayerList;
     std::vector<emoteframe*> frameList;
     std::vector<emotenode*> children;
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: GPL-3.0-or-later
+    // Mikage (GPL-3.0-or-later): particle layers.
+    std::shared_ptr<const EmoteEmitterSettings> emitter; // type 4 only
+    // SPDX-SnippetEnd
 
     emotefile* _filePtr = nullptr;
 };

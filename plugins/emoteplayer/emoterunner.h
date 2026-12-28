@@ -17,6 +17,7 @@ namespace emoteplayer
     class emotenoderef;
     class emotemotionref;
     class emoteengine;
+    struct EmoteEmitterState;
 
     struct emotelimit // 区域限制
     {
@@ -107,7 +108,7 @@ namespace emoteplayer
         // shown, keyed by everything the lookup reads (see checkDrawStatus).
         struct SourceResolution
         {
-            enum class Kind : uint8_t { Unresolved, Icon, Motion, Layout, Blank, Shape, Unsupported };
+            enum class Kind : uint8_t { Unresolved, Icon, Motion, Layout, Blank, Shape, Particle, Unsupported };
             Kind kind = Kind::Unresolved;
             const emoteframe* frame = nullptr;
             std::string src;
@@ -154,6 +155,15 @@ namespace emoteplayer
         // A type 12 node's stencil layers, looked up by name on first use.
         std::vector<emotenoderef*> _stencilRefs;
         bool _stencilResolved = false;
+
+        // SPDX-SnippetBegin
+        // SPDX-License-Identifier: GPL-3.0-or-later
+        // Mikage (GPL-3.0-or-later): particle layers.
+        // A type 4 node's live particles, null until it first emits.
+        std::shared_ptr<EmoteEmitterState> _emitter;
+        void updateParticles(float tick, std::vector<emoteRender>& chain, bool emitting,
+                             const emotelimit& lim);
+        // SPDX-SnippetEnd
     };
     // motion辅助类 - 管理按priority排序的nodeList并处理子motion展开
     class emotemotionref
@@ -219,6 +229,25 @@ namespace emoteplayer
         std::vector<void*> _drawMasks;
         bool _masksPrepared = false;
     };
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: GPL-3.0-or-later
+    // Mikage (GPL-3.0-or-later): particle layers.
+    struct EmoteParticle
+    {
+        std::unique_ptr<emotemotionref> motion; // runs on the particle's age
+        double age = 0;                         // frames
+        double x = 0, y = 0, vx = 0, vy = 0;    // player space, pixels and pixels per frame
+        float angle = 0, zoom = 1;
+    };
+    struct EmoteEmitterState
+    {
+        std::vector<EmoteParticle> particles; // oldest first
+        const emoteframe* frame = nullptr;    // the keyframe seen emitting last
+        float tick = 0;                       // and the motion time then
+        double timer = 0;                     // frames until the next steady particle
+        std::uint64_t serial = 0;             // the engine frame that updated this
+    };
+    // SPDX-SnippetEnd
     // 核心模拟引擎
     class emoteengine
     {
@@ -268,6 +297,21 @@ namespace emoteplayer
         std::vector<PlayingTimeline> currTimeline;
         double controlTick = 0;
         void resetControls();
+        // SPDX-SnippetBegin
+        // SPDX-License-Identifier: GPL-3.0-or-later
+        // Mikage (GPL-3.0-or-later): particle layers.
+        // Frames since the last progress, what particles move by, and a count of
+        // progress calls so an emitter that was not shown for a while starts over.
+        double particleDelta = 0;
+        std::uint64_t particleSerial = 0;
+        // Whether something emitted or is still flying, so the picture keeps changing.
+        bool particlesLive = false;
+        double randomBetween(double from, double to)
+        {
+            return from == to ? from
+                              : from + (to - from) * std::generate_canonical<double, 32>(random);
+        }
+        // SPDX-SnippetEnd
         void startTimeline(float tick, const std::string& name, int flags = 0);
         void stopTimeline(const std::string& name, bool isMain = false);
         bool checkTimline(const std::string& name, bool& result, bool isMain = false);
@@ -337,6 +381,7 @@ namespace emoteplayer
         std::map<std::string, EmoteTween> variableTweens;
         std::vector<eyeControl> eyes;
         std::default_random_engine random;
+        double _particleClock = 0; // Mikage (GPL-3.0-or-later): controlTick last progress
     };
     // A snapshot of one draw: queries never rebuild geometry or advance animation.
     struct EmoteHitFrame

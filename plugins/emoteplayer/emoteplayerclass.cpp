@@ -1391,7 +1391,7 @@ int EmotePlayer::compareDrawInputs(const DrawInputs& d, const void* layer, const
                                emtEngine._mainfile->_metadata->_varList.empty()
                            ? float(clockPassed)
                            : 0.0f;
-    if (d.tick != tick) return DrawInputTick;
+    if (d.tick != tick || emtEngine.particlesLive) return DrawInputTick; // Mikage (GPL-3.0-or-later)
     const float transform[9] = {currCoordx, currCoordy, currCoordz, currCamX, currCamY,
                                 currAngle,  currZx,     currZy,     isSelfClear ? 1.0f : 0.0f};
     if (d.mirror != (emtEngine._mainfile && emtEngine._mainfile->isMirror) ||

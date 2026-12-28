@@ -290,6 +290,67 @@ namespace
             file->parseReal(out[i], list[i]);
     }
 
+    // Particle layers.
+    void readReal(emotefile* file, std::map<std::string, uint32_t>& map, const char* key,
+                  double& out)
+    {
+        const auto found = map.find(key);
+        if (found != map.end())
+            file->parseReal(out, found->second);
+    }
+
+    void readInt(emotefile* file, std::map<std::string, uint32_t>& map, const char* key, int& out)
+    {
+        const auto found = map.find(key);
+        int64_t value = 0;
+        if (found != map.end() && file->parseNumber(value, found->second))
+            out = static_cast<int>(value);
+    }
+
+    void readEmitterFrame(emotefile* file, std::map<std::string, uint32_t>& content,
+                          std::shared_ptr<const EmoteEmitterFrame>& out)
+    {
+        const auto found = content.find("prt");
+        std::map<std::string, uint32_t> map;
+        if (found == content.end() || !file->parseObject(map, found->second))
+            return;
+        auto emit = std::make_shared<EmoteEmitterFrame>();
+        readInt(file, map, "trigger", emit->trigger);
+        readReal(file, map, "fmin", emit->fmin);
+        readReal(file, map, "fmax", emit->fmax);
+        readReal(file, map, "vmin", emit->vmin);
+        readReal(file, map, "vmax", emit->vmax);
+        readReal(file, map, "amin", emit->amin);
+        readReal(file, map, "amax", emit->amax);
+        readReal(file, map, "zmin", emit->zmin);
+        readReal(file, map, "zmax", emit->zmax);
+        readReal(file, map, "range", emit->range);
+        out = std::move(emit);
+    }
+
+    std::shared_ptr<const EmoteEmitterSettings> readEmitterSettings(
+        emotefile* file, std::map<std::string, uint32_t>& node)
+    {
+        auto settings = std::make_shared<EmoteEmitterSettings>();
+        readInt(file, node, "particle", settings->shape);
+        readInt(file, node, "particleMaxNum", settings->maxNum);
+        readReal(file, node, "particleAccelRatio", settings->accel);
+        readInt(file, node, "particleFlyDirection", settings->flyDirection);
+        readInt(file, node, "particleApplyZoomToVelocity", settings->zoomToVelocity);
+        const auto found = node.find("particleMotionList");
+        std::vector<uint32_t> list;
+        if (found != node.end())
+            file->parseList(list, found->second);
+        for (const uint32_t offset : list)
+        {
+            std::string name;
+            file->parseString(name, offset);
+            name.erase(std::remove(name.begin(), name.end(), '\0'), name.end());
+            settings->motions.push_back(std::move(name));
+        }
+        return settings;
+    }
+
     void readFrameCurves(emotefile* file, std::map<std::string, uint32_t>& content,
                          std::shared_ptr<const EmoteFrameCurves>& out)
     {
@@ -409,7 +470,10 @@ emoteframe::emoteframe(emotefile* filePtr, uint32_t startOffset) : _filePtr(file
         // Mikage (GPL-3.0-or-later): easing curves, path and the start offset of the
         // motion this keyframe shows (the krkr form names it in src).
         if (filePtr->isMotion)
+        {
             readFrameCurves(filePtr, _rootData, curves);
+            readEmitterFrame(filePtr, _rootData, particle);
+        }
         if (filePtr->isMotion && filePtr->isKrkr)
         {
             const auto motion = _rootData.find("motion");
@@ -614,6 +678,8 @@ emotenode::emotenode(emotemotion* rootmotion,
     }
     filePtr->parseNumber(tmp, _rootData["type"]);
     type = static_cast<uint8_t>(tmp);
+    if (type == 4 && filePtr->isMotion)
+        emitter = readEmitterSettings(filePtr, _rootData); // Mikage (GPL-3.0-or-later)
     // mask
     it = _rootData.find("meshSyncChildMask");
     if (it != _rootData.end())
