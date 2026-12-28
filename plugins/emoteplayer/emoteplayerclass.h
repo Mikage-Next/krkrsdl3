@@ -252,7 +252,7 @@ public:
     void set_variableKeys() { throw "reject to set variableKeys"; };
     tTJSVariant get_variableKeys();
     property_marco(tickCount, tjs_real, clockPassed);
-    property_marco(speed, tjs_real, speedRatio);
+    property_marco(speed, tjs_real, playSpeed);
     tTJSVariant get_outline() { return tTJSVariant(); }
     void set_outline(tTJSVariant v){/* TODO */};
     property_marco(tags, tTJSVariant, _tags);
@@ -357,7 +357,12 @@ private:
     ResourceManager* _resourceManager;
     emoteengine emtEngine;
     tjs_real clockPassed = -1.0;
-    tjs_real speedRatio = 1000.0 / 60.0;
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: GPL-3.0-or-later
+    // Mikage (GPL-3.0-or-later): playback rate, 1 is normal (as in the
+    // original motionplayer.dll).
+    tjs_real playSpeed = 1.0;
+    // SPDX-SnippetEnd
     EmoteTween coordX, coordY, rotation, scale{1, 1}, scaleY{1, 1};
     EmoteTween forces[3][2];
     // setColor() channels R, G, B, A; 1 is neutral (0xFF808080).

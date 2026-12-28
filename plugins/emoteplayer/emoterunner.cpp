@@ -581,7 +581,14 @@ void emotenoderef::progress(float tick, std::vector<emoteRender>& renderList, em
             refMtn->_subMotionRefs.push_back(currentMtnRef);
             krkrsdl3::TVPRecordEmoteSubmotionRebuild(
                 SDL_GetTicksNS() - submotionRebuildStarted, submotionCreated);
-            currentMtnRef->progress(tick + currTimeOffset, chain,
+            // SPDX-SnippetBegin
+            // SPDX-License-Identifier: GPL-3.0-or-later
+            // Mikage (GPL-3.0-or-later): a looping motion loops over its own length,
+            // whatever the length of the loop that shows it. This node's tick is
+            // already wrapped by the parent (a 1-frame parent would hold it at 0).
+            const float childTick = currentMtn->loopTime >= 0 ? refMtn->clock : tick;
+            // SPDX-SnippetEnd
+            currentMtnRef->progress(childTick + currTimeOffset, chain,
                             {originX, originY, width, height, lim.zMax, lim.viewW, lim.viewH});
         }
     }
@@ -846,6 +853,7 @@ void emotemotionref::progress(float tick, std::vector<emoteRender>& renderList, 
 {
     _shapeCount = 0;
     _masksPrepared = false; // prepared masks belong to the previous geometry
+    clock = tick; // Mikage (GPL-3.0-or-later)
 
     if (currentMotion == nullptr) return;
 

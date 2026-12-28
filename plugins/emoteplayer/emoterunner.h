@@ -186,6 +186,12 @@ namespace emoteplayer
                          const std::vector<emoteRender>& methods, float viewW, float viewH);
 
         emotemotion* currentMotion = nullptr;
+        // SPDX-SnippetBegin
+        // SPDX-License-Identifier: GPL-3.0-or-later
+        // Mikage (GPL-3.0-or-later): the time passed to progress(), before this
+        // motion's own loop wraps it. Looping sub-motions run on it.
+        float clock = 0;
+        // SPDX-SnippetEnd
         emoteengine* refTop = nullptr;
         emotenoderef* parent = nullptr;
         std::string label; // retain the instance label in the drawn snapshot

@@ -1227,13 +1227,13 @@ bool EmotePlayer::get_animating()
 }
 void EmotePlayer::progress(tjs_real mstime)
 {
-    if (_isStop || !std::isfinite(mstime) || mstime < 0 || !std::isfinite(speedRatio) || speedRatio <= 0)
+    if (_isStop || !std::isfinite(mstime) || mstime < 0 || !std::isfinite(playSpeed) || playSpeed < 0)
         return;
     const Uint64 profileStarted = SDL_GetTicksNS();
     Uint64 controlNS = 0, sampleNS = 0, physicsNS = 0;
     if (emtEngine._mainfile != nullptr && emtEngine._mainmotion != nullptr && clockPassed > -1.0)
     {
-        const double frames = mstime / speedRatio;
+        const double frames = mstime * 60.0 / 1000.0 * playSpeed; // Mikage (GPL-3.0-or-later)
         emtEngine.controlTick += frames;
         currCoordx = coordX.value(emtEngine.controlTick);
         currCoordy = coordY.value(emtEngine.controlTick);
